@@ -1,4 +1,4 @@
-import { boardColumns, DEFAULT_BOARD_LABELS } from './lib/board-columns';
+import { boardColumns, initialBoardSelection, WORK_BOARD_LABELS } from './lib/board-columns';
 import { isQuiet, quietFor } from './lib/seen';
 import { displayTitle } from '../shared/notes.mjs';
 import PhoneSearch from './components/PhoneSearch';
@@ -33,6 +33,9 @@ import CardDetailPanel from './components/CardDetailPanel';
 import SettingsPanel from './components/SettingsPanel';
 import ArchiveView from './components/ArchiveView';
 import Toast from './components/Toast';
+import WorkToolbar from './components/WorkToolbar';
+import { WorkProvider } from './lib/work';
+import { parseWorkFilter, workFilterStorageKey } from './lib/work-helpers';
 import ShortcutSheet from './components/ShortcutSheet';
 import './styles/labels.css';
 import './styles/remind.css';
@@ -180,14 +183,40 @@ export default function App() {
   const [column, setColumn] = useState<string>(initial.current.column ?? 'todo');
   const [view, setViewState] = useState<View>(readView);
   const viewRef = useRef(view);
-  const initialBoard = useRef(false);
+  const roomScope = `${currentAccount()?.user || 'local'}:${currentRoom()?.id || 'personal'}`;
+  const initialBoard = useRef('');
+  const workFilterLoaded = useRef('');
+  const skipWorkFilterSave = useRef('');
   useEffect(() => {
-    if (!store.ready || initialBoard.current) return;
-    initialBoard.current = true;
-    if (viewRef.current === 'board') actions.setLabelFilter(DEFAULT_BOARD_LABELS);
-  }, [store.ready]);
+    if (!store.ready || initialBoard.current === roomScope) return;
+    const hasWorkLabels = WORK_BOARD_LABELS.every((id) => store.labels.some((label) => label.id === id));
+    const room = currentRoom();
+    let savedWorkFilter: string[] | null = null;
+    if (room?.work) {
+      if (!hasWorkLabels) return;
+      try { savedWorkFilter = parseWorkFilter(localStorage.getItem(workFilterStorageKey(currentAccount()?.user || 'local', room.id))); } catch { /* storage blocked */ }
+      workFilterLoaded.current = roomScope;
+      skipWorkFilterSave.current = roomScope;
+      const initialSelection = initialBoardSelection(true, savedWorkFilter, store.labels);
+      if (initialSelection) actions.setLabelFilter(initialSelection);
+    } else if (viewRef.current === 'board') {
+      const initialSelection = initialBoardSelection(false, null, store.labels);
+      if (initialSelection) actions.setLabelFilter(initialSelection);
+    }
+    initialBoard.current = roomScope;
+  }, [roomScope, store.ready, store.labels]);
+  useEffect(() => {
+    if (!currentRoom()?.work || workFilterLoaded.current !== roomScope) return;
+    if (skipWorkFilterSave.current === roomScope) {
+      skipWorkFilterSave.current = '';
+      return;
+    }
+    try { localStorage.setItem(workFilterStorageKey(currentAccount()?.user || 'local', currentRoom()?.id || 'personal'), JSON.stringify(store.labelFilter)); } catch { /* storage blocked */ }
+  }, [roomScope, store.labelFilter]);
   const setView = useCallback((v: View, resetBoard = true) => {
-    if (v === 'board' && resetBoard) actions.setLabelFilter(DEFAULT_BOARD_LABELS);
+    if (v === 'board' && resetBoard) {
+      if (!currentRoom()?.work) actions.setLabelFilter(initialBoardSelection(false, null, store.labels) ?? []);
+    }
     viewRef.current = v;
     setViewState(v);
     try {
@@ -195,7 +224,7 @@ export default function App() {
     } catch {
       /* storage blocked */
     }
-  }, []);
+  }, [store.labels]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [crumbs, setCrumbs] = useState<string[]>([]); // v6 §5: the parents walked through to the open card
   const [assistantOpen, setAssistantOpen] = useState(false);
@@ -299,8 +328,9 @@ export default function App() {
   const appRef = useRef<HTMLDivElement>(null);
   const viewSlide = usePhoneViewSlide(appRef);
   useEffect(() => {
-    if (store.ready && !boardTabs.includes(column)) changeColumn(boardTabs[0]);
-  }, [store.ready, store.labelFilter, column]);
+    if (store.ready && selectedColumns.length && !selectedColumns.includes(column)) changeColumn(selectedColumns[0]);
+  }, [store.ready, store.labelFilter, store.labels, column]);
+  const waitingForWorkFilter = !!currentRoom()?.work && view === 'board' && initialBoard.current !== roomScope;
 
   // Back / forward and external hash changes (intents).
   useEffect(() => {
@@ -578,6 +608,7 @@ export default function App() {
   );
 
   return (
+    <WorkProvider key={`${currentAccount()?.user || 'local'}:${currentRoom()?.id || 'personal'}`}>
     <div
       ref={appRef}
       className={`app${phone ? ' phone' : ' desktop'}`}
@@ -597,10 +628,12 @@ export default function App() {
         onViewChange={setView}
         onOpenCard={openCard}
         assistantOpen={!!assistantOpen && !store.readOnly}
-      />
+      >
+        <WorkToolbar />
+      </TopBar>
       <Banners />
 
-      {!store.ready ? (
+      {!store.ready || waitingForWorkFilter ? (
         <DelayedLoading />
       ) : !phone ? (
         // §11.14: both views stay mounted side by side and slide; the hidden one is inert.
@@ -710,6 +743,7 @@ export default function App() {
         {announcement}
       </div>
     </div>
+    </WorkProvider>
   );
 }
 

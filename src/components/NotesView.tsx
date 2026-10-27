@@ -7,7 +7,7 @@ import { createPortal } from 'react-dom';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Card, CardItem, Label } from '../lib/types';
 import { actions, state, useLabels, useReadOnly, useStore } from '../hooks/useStore';
-import { cardLabels, passesNotesFilter } from '../lib/labels';
+import { cardLabels, passesLabelFilter, passesNotesFilter } from '../lib/labels';
 import { LabelPill, SuggestedPill } from './Labels';
 import { searchMatches } from '../lib/search';
 import { bodyLinks, displayTitle, firstImage, hostOf, isCardDone, parentsOf, stripMd } from '../../shared/notes.mjs';
@@ -22,6 +22,8 @@ import { useDropdownPresence } from '../hooks/useDropdownPresence';
 import { FilterEmpty } from './Labels';
 import { useListFlip } from '../lib/flip';
 import { edgeScroll } from '../lib/input';
+import { useWork } from '../lib/work';
+import { includeDoneForWorkFilter } from '../lib/work-helpers';
 
 interface Props {
   query: string;
@@ -66,13 +68,18 @@ export function shortDate(iso: string, now = new Date()): string {
 
 export default function NotesView({ query, openCardId, selectedId, onSelect, onOpenCard, phone }: Props) {
   const store = useStore();
+  const work = useWork();
   const readOnly = store.readOnly;
   // The panel floats over the grid, so opening a card never reflows it.
   const cols = phone ? 1 : 4;
   const q = query.trim();
   const all = useMemo(
-    () => gridOrder(store.cards.filter((c) => inGrid(c) && passesNotesFilter(c, store.notesFilter, store.labels))),
-    [store.cards, store.notesFilter, store.labels],
+    () => gridOrder(store.cards.filter((c) => {
+      const notesFilterMatches = passesNotesFilter(c, store.notesFilter, store.labels) ||
+        (includeDoneForWorkFilter(isCardDone(c), work.roomWork, work.filter) && passesLabelFilter(c, store.notesFilter));
+      return inGrid(c) && notesFilterMatches && work.passesFilter(c.id);
+    })),
+    [store.cards, store.notesFilter, store.labels, work.passesFilter, work.roomWork, work.filter],
   );
   const shown = q ? all.filter((c) => searchMatches(c, query, store.labels)) : all;
 

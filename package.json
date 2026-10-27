@@ -17,7 +17,7 @@
     "test:copy": "tsx scripts/copy.test.ts",
     "test:store": "tsx scripts/store.test.ts",
     "test:api": "tsx scripts/api.test.ts",
-    "test": "npm run test:merge && npm run test:sync && npm run test:syncclient && npm run test:db && npm run test:derive && npm run test:reducer && npm run test:copy && npm run test:composer && npm run test:store && npm run test:api && npm run test:search && npm run test:external && npm run test:serverboard && npm run test:reminders && npm run test:repeat && npm run test:files && npm run test:share && npm run test:readonly && npm run test:windows && npm run test:accounts && npm run test:email && npm run test:ai && npm run test:capture && npm run test:notes && npm run test:tint && npm run test:automations && npm run test:sherlock && npm run test:bot-workspaces && npm run test:appearance",
+    "test": "npm run test:merge && npm run test:sync && npm run test:syncclient && npm run test:db && npm run test:derive && npm run test:reducer && npm run test:copy && npm run test:composer && npm run test:store && npm run test:api && npm run test:search && npm run test:external && npm run test:serverboard && npm run test:reminders && npm run test:repeat && npm run test:files && npm run test:share && npm run test:readonly && npm run test:windows && npm run test:accounts && npm run test:email && npm run test:ai && npm run test:capture && npm run test:notes && npm run test:tint && npm run test:automations && npm run test:sherlock && npm run test:bot-workspaces && npm run test:appearance && npm run test:work",
     "test:merge": "node scripts/merge.test.mjs",
     "test:syncclient": "tsx scripts/sync-client.test.ts",
     "test:search": "tsx scripts/search.test.ts",
@@ -40,7 +40,8 @@
     "test:automations": "node --test scripts/automations.test.mjs scripts/flows.test.mjs",
     "test:sherlock": "node --test scripts/sherlock.test.mjs scripts/sherlock-server.test.mjs",
     "test:bot-workspaces": "node --test scripts/bot-workspaces.test.mjs",
-    "test:appearance": "tsx scripts/appearance.test.ts"
+    "test:appearance": "tsx scripts/appearance.test.ts",
+    "test:work": "node --test scripts/work-store.test.mjs scripts/work-server.test.mjs scripts/herdr-bridge.test.mjs scripts/install-work-bridge.test.mjs && tsx scripts/work-ui.test.ts"
   },
   "dependencies": {
     "idb": "^8.0.0",

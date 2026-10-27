@@ -2,7 +2,7 @@ import Rooms from './Rooms';
 import { GearIcon, MoreIcon } from './Icons';
 import { currentAccount } from '../lib/account';
 // §4.1 board header: "Board", mono date, mono counter (+ offline hint), search (§4.4), settings.
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { useStore } from '../hooks/useStore';
 import { useDropdownPresence } from '../hooks/useDropdownPresence';
@@ -93,6 +93,7 @@ interface Props {
   onOpenCard?(id: string): void;
   /** §11.20.7: the sparkle shows the selected look while the assistant is open. */
   assistantOpen?: boolean;
+  children?: ReactNode;
 }
 
 const STALE_MS = 3 * 86400000;
@@ -111,6 +112,7 @@ export default function TopBar({
   onViewChange,
   onOpenCard,
   assistantOpen = false,
+  children,
 }: Props) {
   const store = useStore();
   const { cards, counts, labels, readOnly } = store;
@@ -450,6 +452,7 @@ export default function TopBar({
           </button>
         </div>
       )}
+      {children}
     </header>
   );
 }

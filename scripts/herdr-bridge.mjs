@@ -1,0 +1,847 @@
+#!/usr/bin/env node
+import { createHash, randomUUID } from 'node:crypto';
+import { execFile as execFileCallback } from 'node:child_process';
+import { promisify } from 'node:util';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { lstat, mkdir, open, readFile, realpath, readdir, rename, stat, unlink } from 'node:fs/promises';
+import { collectTranscriptEvents } from '../shared/herdr-transcripts.mjs';
+
+const execFile = promisify(execFileCallback);
+const HOME = homedir();
+const DEFAULT_STATE_PATH = path.join(HOME, '.local', 'state', 'todos-work', 'herdr-bridge.json');
+const MAX_JSON_BYTES = 1024 * 1024;
+const MAX_BYTES_PER_TRANSCRIPT_CYCLE = 128 * 1024;
+const LOOP_INTERVAL_MS = 3000;
+const SUPPORTED_TRANSCRIPT_AGENTS = new Set(['claude', 'codex', 'pi']);
+const MAX_TRANSCRIPT_PATHS_PER_SESSION = 8;
+
+function nowIso() {
+	return new Date().toISOString();
+}
+
+function statePath() {
+	return path.resolve(process.env.HERDR_WORK_STATE || DEFAULT_STATE_PATH);
+}
+
+function emptyState() {
+	return {
+		version: 1,
+		bridgeId: randomUUID(),
+		machine: process.env.HERDR_WORK_MACHINE || 'Local',
+		serverSession: null,
+		hookSessions: {},
+		transcripts: {},
+		journal: {},
+		notificationEventIds: [],
+		bootstrapComplete: false,
+	};
+}
+
+async function readState() {
+	try {
+		const parsed = JSON.parse(await readFile(statePath(), 'utf8'));
+		if (parsed.version !== 1 || typeof parsed.bridgeId !== 'string') throw new Error('Invalid bridge state file');
+		parsed.machine = process.env.HERDR_WORK_MACHINE || parsed.machine || 'Local';
+		parsed.hookSessions ||= {};
+		parsed.transcripts ||= {};
+		parsed.journal ||= {};
+		parsed.notificationEventIds ||= [];
+		return parsed;
+	} catch (error) {
+		if (error.code === 'ENOENT') return emptyState();
+		throw error;
+	}
+}
+
+async function atomicWriteState(state) {
+	const filename = statePath();
+	await mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
+	const temporary = `${filename}.${process.pid}.${randomUUID()}.tmp`;
+	const file = await open(temporary, 'wx', 0o600);
+	try {
+		await file.writeFile(JSON.stringify(state));
+		await file.sync();
+	} finally {
+		await file.close();
+	}
+	await rename(temporary, filename);
+}
+
+async function withStateLock(fn) {
+	const filename = `${statePath()}.lock`;
+	await mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
+	let handle;
+	for (let attempt = 0; attempt < 60; attempt++) {
+		try {
+			handle = await open(filename, 'wx', 0o600);
+			await handle.writeFile(`${process.pid}\n${Date.now()}\n`);
+			break;
+		} catch (error) {
+			if (error.code !== 'EEXIST') throw error;
+			try {
+				const lock = await stat(filename);
+				if (Date.now() - lock.mtimeMs > 300_000) await unlink(filename);
+			} catch (statError) {
+				if (statError.code !== 'ENOENT') throw statError;
+			}
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+	}
+	if (!handle) throw new Error('Bridge state is busy');
+	try {
+		const state = await readState();
+		const result = await fn(state);
+		await atomicWriteState(state);
+		return result;
+	} finally {
+		await handle.close();
+		await unlink(filename).catch(() => {});
+	}
+}
+
+async function persistStateChanges(state) {
+	await withStateLock(async (current) => {
+		current.serverSession = state.serverSession;
+		current.machine = state.machine;
+		current.bootstrapComplete = state.bootstrapComplete;
+		current.transcripts = { ...current.transcripts, ...state.transcripts };
+		current.journal = { ...current.journal, ...state.journal };
+		current.notificationEventIds = [...new Set([...(current.notificationEventIds || []), ...(state.notificationEventIds || [])])].slice(-3000);
+		Object.assign(state, current);
+	});
+}
+
+function parseJsonOutput(output, label) {
+	try {
+		return JSON.parse(output);
+	} catch {
+		throw new Error(`${label} returned invalid JSON`);
+	}
+}
+
+async function herdr(args, { timeout = 10_000 } = {}) {
+	if (process.env.HERDR_ENV !== '1') throw new Error('HERDR_ENV=1 is required to control the active Herdr session');
+	const { stdout } = await execFile('herdr', args, { timeout, maxBuffer: MAX_JSON_BYTES, windowsHide: true });
+	return stdout.trim();
+}
+
+function snapshotFromResponse(value) {
+	const snapshot = value?.result?.snapshot;
+	if (value?.result?.type !== 'session_snapshot' || !snapshot || !Array.isArray(snapshot.panes) || !Array.isArray(snapshot.agents)) {
+		throw new Error('Herdr returned an incomplete session snapshot');
+	}
+	return snapshot;
+}
+
+export async function getHerdrContext(machine = process.env.HERDR_WORK_MACHINE || 'Local') {
+	const [snapshotOutput, sessionsOutput, statusOutput] = await Promise.all([
+		herdr(['api', 'snapshot']),
+		herdr(['session', 'list', '--json']),
+		herdr(['status']),
+	]);
+	const snapshot = snapshotFromResponse(parseJsonOutput(snapshotOutput, 'herdr api snapshot'));
+	const sessions = parseJsonOutput(sessionsOutput, 'herdr session list').sessions;
+	const socketMatch = statusOutput.match(/^\s*socket:\s*(.+)\s*$/m);
+	if (!socketMatch) throw new Error('herdr status did not report the active socket path');
+	const activeSocketPath = await realpath(socketMatch[1].trim());
+	const current = await Promise.any((sessions || []).filter((session) => session.running && session.socket_path).map(async (session) => {
+		const candidate = await realpath(session.socket_path);
+		if (candidate !== activeSocketPath) throw new Error('This is a different Herdr socket');
+		return session;
+	})).catch(() => null);
+	if (!current?.name) throw new Error('Active Herdr socket is not present in the session registry');
+	const socketPath = activeSocketPath;
+	const serverSession = createHash('sha256')
+		.update(`${machine}\0${current.name}\0${socketPath}`)
+		.digest('hex');
+	return { snapshot, sessionName: current.name, socketPath, serverSession };
+}
+
+export function findAgentProcess(processes, agent) {
+	if (!Array.isArray(processes)) return null;
+	const target = String(agent || '').toLowerCase();
+	const match = processes.find((process) => {
+		const names = [process.name, process.argv0].filter(Boolean).map((value) => path.basename(String(value)).toLowerCase());
+		const command = String(process.cmdline || (process.argv || []).join(' ')).toLowerCase();
+		return names.includes(target) || command.includes(`/${target}`) || command === target;
+	});
+	return Number.isInteger(match?.pid) && match.pid > 0 ? match.pid : null;
+}
+
+async function processIdentity(pane) {
+	const output = await herdr(['pane', 'process-info', '--pane', pane.pane_id]).catch(() => null);
+	if (!output) return null;
+	let response;
+	try { response = JSON.parse(output); } catch { return null; }
+	return findAgentProcess(response?.result?.process_info?.foreground_processes, pane.agent);
+}
+
+export function sourceIdFor(bridgeId, serverSession, pane, hook) {
+	const sessionId = pane.agent_session?.value || hook?.sessionId;
+	const stable = sessionId || pane.terminal_id;
+	const scopedId = createHash('sha256').update(`${serverSession}\0${pane.agent}\0${stable}`).digest('hex');
+	return `${bridgeId}:${scopedId}`.slice(0, 200);
+}
+
+function agentState(value) {
+	if (value === 'working') return 'working';
+	if (value === 'idle' || value === 'done') return 'idle';
+	if (value === 'blocked') return 'blocked';
+	if (value === 'unknown') return 'unknown';
+	return 'offline';
+}
+
+async function readDirectories(parent) {
+	try {
+		return await readdir(parent, { withFileTypes: true });
+	} catch (error) {
+		if (error.code === 'ENOENT') return [];
+		throw error;
+	}
+}
+
+function safeSessionId(value) {
+	return typeof value === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(value);
+}
+
+export async function findClaudeTranscript(sessionId, claudeHome = path.join(HOME, '.claude')) {
+	if (!safeSessionId(sessionId)) return null;
+	const projects = await readDirectories(path.join(claudeHome, 'projects'));
+	for (const project of projects) {
+		if (!project.isDirectory()) continue;
+		const candidate = path.join(claudeHome, 'projects', project.name, `${sessionId}.jsonl`);
+		try {
+			const linkInfo = await lstat(candidate);
+			if (linkInfo.isFile() && !linkInfo.isSymbolicLink() && await claudeTranscriptHasIdentity(candidate, sessionId)) return candidate;
+		} catch (error) {
+			if (error.code !== 'ENOENT') throw error;
+		}
+	}
+	return null;
+}
+
+async function claudeTranscriptHasIdentity(filename, sessionId) {
+	const file = await open(filename, 'r');
+	try {
+		const buffer = Buffer.alloc(64 * 1024);
+		const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+		for (const line of buffer.toString('utf8', 0, bytesRead).split('\n').slice(0, 40)) {
+			try {
+				const record = JSON.parse(line);
+				if (record.sessionId === sessionId || record.session_id === sessionId) return true;
+			} catch { /* ignore incomplete or non-message lines */ }
+		}
+		return false;
+	} finally {
+		await file.close();
+	}
+}
+
+async function exactTranscriptSearch(agent, sessionId) {
+	if (!safeSessionId(sessionId)) return null;
+	const root = agent === 'codex'
+		? path.join(HOME, '.codex', 'sessions')
+		: path.join(HOME, '.pi', 'agent', 'sessions');
+	const expectedName = agent === 'codex' ? `-${sessionId}.jsonl` : `_${sessionId}.jsonl`;
+	const pending = [root];
+	let visited = 0;
+	while (pending.length && visited++ < 10_000) {
+		const current = pending.pop();
+		for (const entry of await readDirectories(current)) {
+			const candidate = path.join(current, entry.name);
+			if (entry.isDirectory() && !entry.isSymbolicLink()) pending.push(candidate);
+			else if (entry.isFile() && entry.name.endsWith(expectedName)) {
+				const info = await stat(candidate);
+				if (info.isFile() && await transcriptHasIdentity(agent, candidate, sessionId)) return candidate;
+			}
+		}
+	}
+	return null;
+}
+
+async function transcriptHasIdentity(agent, filename, sessionId) {
+	const file = await open(filename, 'r');
+	try {
+		const buffer = Buffer.alloc(64 * 1024);
+		const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+		const firstLine = buffer.toString('utf8', 0, bytesRead).split('\n', 1)[0];
+		const record = JSON.parse(firstLine);
+		if (agent === 'codex') return record.type === 'session_meta' && (record.payload?.id === sessionId || record.payload?.session_id === sessionId);
+		return record.type === 'session' && record.id === sessionId;
+	} catch {
+		return false;
+	} finally {
+		await file.close();
+	}
+}
+
+async function transcriptFor(pane, hook) {
+	const sessionId = pane.agent_session?.value || hook?.sessionId;
+	if (pane.agent === 'claude') return sessionId ? findClaudeTranscript(sessionId) : null;
+	if (hook?.sessionId && hook?.transcriptPath && hook.sessionId === sessionId) {
+		const allowedRoot = pane.agent === 'codex'
+			? path.join(HOME, '.codex', 'sessions')
+			: path.join(HOME, '.pi', 'agent', 'sessions');
+		try {
+			const candidate = await realpath(hook.transcriptPath);
+			if (candidate.startsWith(`${await realpath(allowedRoot)}${path.sep}`) && await transcriptHasIdentity(pane.agent, candidate, sessionId)) return candidate;
+		} catch { return null; }
+	}
+	return sessionId ? exactTranscriptSearch(pane.agent, sessionId) : null;
+}
+
+async function processStartedAt(processId) {
+	if (!Number.isInteger(processId) || processId <= 0) return null;
+	try {
+		const { stdout } = await execFile('ps', ['-p', String(processId), '-o', 'lstart='], { timeout: 2_000, maxBuffer: 2048, windowsHide: true });
+		return stdout.trim() || null;
+	} catch {
+		return null;
+	}
+}
+
+async function hookForPane(state, pane, processId) {
+	const entry = Object.values(state.hookSessions).find((entry) =>
+		entry.paneId === pane.pane_id &&
+		entry.agent === pane.agent &&
+		entry.terminalId === pane.terminal_id &&
+		Number.isInteger(entry.processId) && entry.processId === processId &&
+		(!pane.agent_session?.value || entry.sessionId === pane.agent_session.value),
+	) || null;
+	if (!entry || typeof entry.processStartedAt !== 'string') return null;
+	return await processStartedAt(processId) === entry.processStartedAt ? entry : null;
+}
+
+export async function buildInventory({ state, context, dryRun = false, readTranscripts = true, getProcessIdentity = processIdentity, resolveTranscript = transcriptFor } = {}) {
+	const snapshot = context.snapshot;
+	const workspaceById = new Map(snapshot.workspaces.map((item) => [item.workspace_id, item]));
+	const tabById = new Map(snapshot.tabs.map((item) => [item.tab_id, item]));
+	const inventory = [];
+	const panesBySource = new Map();
+	const panes = [...snapshot.panes]
+		.filter((pane) => typeof pane.agent === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.+-]{0,79}$/.test(pane.agent) && pane.terminal_id && pane.pane_id)
+		.map((pane) => ({ ...pane, agent: pane.agent.toLowerCase() }))
+		.sort((a, b) => a.pane_id < b.pane_id ? -1 : a.pane_id > b.pane_id ? 1 : 0);
+	for (const pane of panes) {
+		const processId = await getProcessIdentity(pane);
+		const hook = await hookForPane(state, pane, processId);
+		const sourceId = sourceIdFor(state.bridgeId, context.serverSession, pane, hook);
+		if (!panesBySource.has(sourceId)) panesBySource.set(sourceId, []);
+		panesBySource.get(sourceId).push({ pane, processId, hook, sessionId: pane.agent_session?.value || hook?.sessionId });
+	}
+	for (const [sourceId, members] of panesBySource) {
+		const prior = state.transcripts[sourceId] || {};
+		const fileCursors = { ...(prior.files || {}) };
+		const knownIds = new Set(prior.eventIds || []);
+		const eventById = new Map();
+		const processedPaths = new Set();
+		let transcriptAvailable = false;
+		for (const member of members) {
+			const { pane, hook } = member;
+			if (!SUPPORTED_TRANSCRIPT_AGENTS.has(pane.agent)) continue;
+			const transcriptPath = await resolveTranscript(pane, hook);
+			if (!transcriptPath) continue;
+			if (!readTranscripts || processedPaths.has(transcriptPath)) {
+				transcriptAvailable = true;
+				continue;
+			}
+			processedPaths.add(transcriptPath);
+			try {
+				const previousState = fileCursors[transcriptPath] || (prior.file === transcriptPath && prior.offset != null ? prior : null);
+				const delta = await collectTranscriptEvents(pane.agent, transcriptPath, {
+					sourceId,
+					previousState,
+					pendingAssistant: previousState?.pendingAssistant ?? null,
+					settled: pane.agent_status === 'idle' || pane.agent_status === 'done',
+					maxBytes: MAX_BYTES_PER_TRANSCRIPT_CYCLE,
+				});
+				transcriptAvailable = true;
+				if (delta.bootstrap || delta.truncated) {
+					const historicalReplies = delta.events
+						.filter((event) => event.kind === 'reply')
+						.map((event) => `${sourceId}\0${event.id}`);
+					state.notificationEventIds = [...new Set([...(state.notificationEventIds || []), ...historicalReplies])].slice(-3000);
+				}
+				fileCursors[transcriptPath] = {
+					offset: delta.offset,
+					partialLine: delta.partialLine,
+					lineStart: delta.lineStart,
+					discardingLine: delta.discardingLine,
+					pendingAssistant: delta.pendingAssistant,
+				};
+				for (const event of delta.events) if (!knownIds.has(event.id)) eventById.set(event.id, event);
+			} catch { /* A duplicate pane can point at a stale or inaccessible transcript. */ }
+		}
+		const events = [...eventById.values()];
+		if (readTranscripts && transcriptAvailable) {
+			const eventIds = [...new Set([...knownIds, ...events.map((event) => event.id)])].slice(-3000);
+			state.transcripts[sourceId] = {
+				...prior,
+				files: Object.fromEntries(Object.entries(fileCursors).slice(-MAX_TRANSCRIPT_PATHS_PER_SESSION)),
+				eventIds,
+			};
+		}
+		const { pane, processId, sessionId } = members[0];
+		const workspace = workspaceById.get(pane.workspace_id);
+		const tab = tabById.get(pane.tab_id);
+		inventory.push({
+			sourceId,
+			identity: {
+				terminalId: pane.terminal_id,
+				...(sessionId ? { sessionId } : {}),
+				paneId: pane.pane_id,
+				agent: pane.agent,
+				...(processId ? { processId: String(processId) } : {}),
+			},
+			askEnabled: Boolean(sessionId || processId),
+			...(sessionId || processId ? {} : { askDisabledReason: 'Herdr did not expose a session ID or process ID for this pane' }),
+			workspaceId: pane.workspace_id,
+			workspace: workspace?.label || pane.workspace_id,
+			tabId: pane.tab_id,
+			tab: tab?.label || pane.tab_id,
+			title: pane.terminal_title_stripped || pane.terminal_title || pane.agent,
+			agent: pane.agent,
+			state: agentState(pane.agent_status),
+			connected: pane.agent_status !== 'offline',
+			transcriptAvailable,
+			historyWindow: 'recent',
+			events,
+		});
+	}
+	if (!dryRun) state.bootstrapComplete = true;
+	return inventory;
+}
+
+async function showReplyNotification(pane, event, notificationCommand = herdr) {
+	const title = String(pane.terminal_title_stripped || pane.terminal_title || pane.agent).slice(0, 100);
+	await notificationCommand(['notification', 'show', `Todos · ${title}`, '--body', 'New reply', '--sound', 'done']).catch(() => {});
+}
+
+async function requireToken() {
+	let token = process.env.TODOS_WORK_TOKEN;
+	if (!token && process.env.TODOS_WORK_TOKEN_FILE) {
+		try { token = await readFile(process.env.TODOS_WORK_TOKEN_FILE, 'utf8'); } catch { /* handled below */ }
+	}
+	token = token?.trim();
+	if (!token) throw new Error('Set TODOS_WORK_TOKEN or TODOS_WORK_TOKEN_FILE');
+	return token;
+}
+
+function baseUrl() {
+	const raw = process.env.TODOS_BASE;
+	if (!raw) throw new Error('Set TODOS_BASE');
+	const url = new URL(raw);
+	if (url.username || url.password || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) {
+		throw new Error('TODOS_BASE must be HTTPS or a loopback HTTP origin');
+	}
+	return url;
+}
+
+async function apiRequest(route, { method = 'GET', body, token, base } = {}) {
+	const url = new URL(route, base);
+	const response = await fetch(url, {
+		method,
+		headers: {
+			Authorization: `Bearer ${token}`,
+			...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+		},
+		...(body === undefined ? {} : { body: JSON.stringify(body) }),
+		signal: AbortSignal.timeout(15_000),
+	});
+	const text = await response.text();
+	if (text.length > MAX_JSON_BYTES) throw new Error(`Work API response too large (${response.status})`);
+	let value = {};
+	if (text) {
+		try { value = JSON.parse(text); } catch { throw new Error(`Work API returned invalid JSON (${response.status})`); }
+	}
+	if (!response.ok) throw new Error(`Work API ${method} ${url.pathname} failed (${response.status})`);
+	return value;
+}
+
+export async function syncInventory(inventory, { state, context, base, token, request = apiRequest } = {}) {
+	return request('/kanban/work/bridge/sync', {
+		method: 'POST',
+		token,
+		base,
+		body: {
+			bridgeId: state.bridgeId,
+			machine: state.machine,
+			serverSession: context.serverSession,
+			completeInventory: true,
+			sessions: inventory,
+		},
+	});
+}
+
+export function sameIdentity(expected, actual, kind = 'ask') {
+	if (!expected || !actual) return false;
+	const keys = kind === 'open' ? ['terminalId', 'paneId', 'agent'] : ['terminalId', 'sessionId', 'paneId', 'agent', 'processId'];
+	for (const key of keys) {
+		if ((expected[key] ?? null) !== (actual[key] ?? null)) return false;
+	}
+	if (kind === 'open') {
+		for (const key of ['sessionId', 'processId']) if (expected[key] != null && expected[key] !== actual[key]) return false;
+		return Boolean(actual.terminalId && actual.paneId && actual.agent);
+	}
+	return Boolean(actual.sessionId || actual.processId);
+}
+
+async function currentSessionFor(sourceId, state, context, expectedIdentity, getProcessIdentity = processIdentity) {
+	const pane = context.snapshot.panes.find((item) =>
+		item.pane_id === expectedIdentity?.paneId &&
+		item.terminal_id === expectedIdentity?.terminalId &&
+		item.agent === expectedIdentity?.agent,
+	);
+	if (!pane) return null;
+	const processId = await getProcessIdentity(pane);
+	const hook = await hookForPane(state, pane, processId);
+	const sessionId = pane.agent_session?.value || hook?.sessionId;
+	if (sourceIdFor(state.bridgeId, context.serverSession, pane, hook) !== sourceId) return null;
+	return {
+		sourceId,
+		identity: {
+			terminalId: pane.terminal_id,
+			...(sessionId ? { sessionId } : {}),
+			paneId: pane.pane_id,
+			agent: pane.agent,
+			...(processId ? { processId: String(processId) } : {}),
+		},
+		agent: pane.agent,
+		state: agentState(pane.agent_status),
+		connected: pane.agent_status !== 'offline',
+	};
+}
+
+async function journalClaim(requestId, state, command, status = 'claimed') {
+	await withStateLock(async (current) => {
+		current.journal[requestId] = {
+			status,
+			command,
+			updatedAt: nowIso(),
+		};
+		Object.assign(state, current);
+	});
+}
+
+async function markJournal(requestId, status, state) {
+	await withStateLock(async (current) => {
+		if (current.journal[requestId]) {
+			current.journal[requestId].status = status;
+			current.journal[requestId].updatedAt = nowIso();
+		}
+		Object.assign(state, current);
+	});
+}
+
+function claimMatches(request, original) {
+	if (!request) return true;
+	return request.requestId === original.requestId &&
+		request.sourceId === original.sourceId &&
+		request.kind === original.kind &&
+		(request.purpose ?? null) === (original.purpose ?? null) &&
+		(request.message ?? null) === (original.message ?? null) &&
+		sameIdentity(original.identity, request.identity, original.kind);
+}
+
+async function claimForCommand(command, state, { base, token, request }) {
+	const result = await request('/kanban/work/bridge/claim', {
+		method: 'POST', base, token,
+		body: { requestId: command.requestId, bridgeId: state.bridgeId },
+	});
+	const claimed = result.command || command;
+	if (!claimMatches(claimed, command)) throw new Error('Claim returned a different command identity');
+	if (result.session?.identity && !sameIdentity(command.identity, result.session.identity, command.kind)) throw new Error('Claimed session identity changed');
+	return claimed;
+}
+
+export async function reconcileInterruptedCommands({ state, base, token, request = apiRequest }) {
+	for (const [requestId, entry] of Object.entries(state.journal)) {
+		if (entry.status !== 'claimed') continue;
+		await request('/kanban/work/bridge/result', {
+			method: 'POST', base, token,
+			body: { requestId, bridgeId: state.bridgeId, status: 'unknown', error: 'Bridge restarted after claim; command was not retried' },
+		}).catch(() => {});
+		await markJournal(requestId, 'unknown', state);
+	}
+}
+
+export async function handleCommand(command, {
+	state,
+	context,
+	base,
+	token,
+	herdrCommand = herdr,
+	request = apiRequest,
+	resolveSession = currentSessionFor,
+	refreshContext,
+} = {}) {
+	refreshContext ||= () => getHerdrContext(state.machine);
+	if (!command || !['ask', 'open'].includes(command.kind) || !command.requestId || !command.sourceId) return { handled: false, reason: 'invalid-command' };
+	if (state.journal[command.requestId]) return { handled: false, reason: 'duplicate' };
+	const currentContext = await refreshContext();
+	const session = await resolveSession(command.sourceId, state, currentContext, command.identity);
+	if (!session || !session.connected) return { handled: false, reason: 'disconnected' };
+	if (!sameIdentity(command.identity, session.identity, command.kind)) return { handled: false, reason: command.kind === 'ask' && !session.identity?.sessionId && !session.identity?.processId ? 'unsafe-identity' : 'identity-changed' };
+	if (command.kind === 'ask' && session.state === 'working') return { handled: false, reason: 'busy-queued' };
+	if (command.kind === 'ask' && !command.message?.trim()) return { handled: false, reason: 'empty-message' };
+
+	const claimedCommand = await claimForCommand(command, state, { base, token, request });
+	await journalClaim(command.requestId, state, claimedCommand);
+	return deliverClaimedCommand(claimedCommand, { state, base, token, herdrCommand, request, resolveSession, refreshContext });
+}
+
+async function deliverClaimedCommand(command, { state, base, token, herdrCommand, request, resolveSession, refreshContext }) {
+	let renewedCommand;
+	try {
+		renewedCommand = await claimForCommand(command, state, { base, token, request });
+		await journalClaim(command.requestId, state, renewedCommand);
+	} catch {
+		await markJournal(command.requestId, 'unknown', state);
+		await request('/kanban/work/bridge/result', {
+			method: 'POST', base, token,
+			body: { requestId: command.requestId, bridgeId: state.bridgeId, status: 'unknown', error: 'Claim renewal failed before delivery' },
+		}).catch(() => {});
+		return { handled: true, reason: 'claim-renewal-unknown' };
+	}
+	const latestContext = await refreshContext();
+	const latest = await resolveSession(command.sourceId, state, latestContext, command.identity);
+	if (!latest || !latest.connected || !sameIdentity(command.identity, latest.identity, command.kind)) {
+		await request('/kanban/work/bridge/result', { method: 'POST', base, token, body: { requestId: command.requestId, bridgeId: state.bridgeId, status: 'failed', error: 'Session identity changed after claim' } }).catch(() => {});
+		await markJournal(command.requestId, 'failed', state);
+		return { handled: true, reason: 'identity-changed-after-claim' };
+	}
+	if (command.kind === 'ask' && latest.state === 'working') {
+		await journalClaim(command.requestId, state, renewedCommand, 'deferred');
+		return { handled: true, reason: 'busy-deferred' };
+	}
+	if (command.kind === 'ask' && latest.state !== 'idle') {
+		await request('/kanban/work/bridge/result', { method: 'POST', base, token, body: { requestId: command.requestId, bridgeId: state.bridgeId, status: 'failed', error: `Agent state is ${latest.state}; no message was sent` } }).catch(() => {});
+		await markJournal(command.requestId, 'failed', state);
+		return { handled: true, reason: latest.state === 'blocked' ? 'blocked' : 'not-idle-after-claim' };
+	}
+	let finalCommand;
+	try {
+		finalCommand = await claimForCommand(renewedCommand, state, { base, token, request });
+		await journalClaim(command.requestId, state, finalCommand);
+		const finalContext = await refreshContext();
+		const finalSession = await resolveSession(command.sourceId, state, finalContext, command.identity);
+		if (!finalSession || !finalSession.connected || !sameIdentity(command.identity, finalSession.identity, command.kind)) {
+			await request('/kanban/work/bridge/result', { method: 'POST', base, token, body: { requestId: command.requestId, bridgeId: state.bridgeId, status: 'failed', error: 'Session identity changed immediately before delivery' } });
+			await markJournal(command.requestId, 'failed', state);
+			return { handled: true, reason: 'identity-changed-before-send' };
+		}
+		if (command.kind === 'ask' && finalSession.state !== 'idle') {
+			if (finalSession.state === 'working') {
+				await journalClaim(command.requestId, state, finalCommand, 'deferred');
+				return { handled: true, reason: 'busy-deferred' };
+			}
+			await request('/kanban/work/bridge/result', { method: 'POST', base, token, body: { requestId: command.requestId, bridgeId: state.bridgeId, status: 'failed', error: `Agent state is ${finalSession.state}; no message was sent` } });
+			await markJournal(command.requestId, 'failed', state);
+			return { handled: true, reason: finalSession.state === 'blocked' ? 'blocked' : 'not-idle-before-send' };
+		}
+		const args = finalCommand.kind === 'ask'
+			? ['agent', 'prompt', finalSession.identity.paneId, finalCommand.message]
+			: ['agent', 'focus', finalSession.identity.paneId];
+		await herdrCommand(args);
+		await markJournal(command.requestId, 'sent', state);
+		await request('/kanban/work/bridge/result', { method: 'POST', base, token, body: { requestId: command.requestId, bridgeId: state.bridgeId, status: 'sent' } });
+		return { handled: true, reason: 'sent' };
+	} catch (error) {
+		await markJournal(command.requestId, 'unknown', state);
+		await request('/kanban/work/bridge/result', { method: 'POST', base, token, body: { requestId: command.requestId, bridgeId: state.bridgeId, status: 'unknown', error: 'Herdr did not confirm whether the command was delivered' } }).catch(() => {});
+		return { handled: true, reason: 'unknown' };
+	}
+}
+
+async function processDeferredCommands({ state, base, token, request, resolveSession, refreshContext, herdrCommand }) {
+	const results = [];
+	for (const entry of Object.values(state.journal)) {
+		if (entry.status !== 'deferred' || !entry.command) continue;
+		let command = entry.command;
+		try {
+			command = await claimForCommand(command, state, { base, token, request });
+			await journalClaim(command.requestId, state, command, 'deferred');
+		} catch {
+			await markJournal(command.requestId, 'unknown', state);
+			await request('/kanban/work/bridge/result', {
+				method: 'POST', base, token,
+				body: { requestId: command.requestId, bridgeId: state.bridgeId, status: 'unknown', error: 'Deferred claim could not be renewed; command was not retried' },
+			}).catch(() => {});
+			results.push({ handled: true, reason: 'claim-expired-or-unknown' });
+			continue;
+		}
+		const currentContext = await refreshContext();
+		const session = await resolveSession(command.sourceId, state, currentContext, command.identity);
+		if (!session) continue;
+		if (!session.connected || !sameIdentity(command.identity, session.identity, command.kind)) {
+			await request('/kanban/work/bridge/result', { method: 'POST', base, token, body: { requestId: command.requestId, bridgeId: state.bridgeId, status: 'failed', error: 'The original session is no longer available' } });
+			await markJournal(command.requestId, 'failed', state);
+			results.push({ handled: true, reason: 'identity-changed' });
+			continue;
+		}
+		if (session.state === 'working') continue;
+		results.push(await deliverClaimedCommand(command, { state, base, token, request, resolveSession, refreshContext, herdrCommand }));
+	}
+	return results;
+}
+
+export async function pollCommands({ state, context, base, token, request = apiRequest, resolveSession = currentSessionFor, refreshContext, herdrCommand = herdr } = {}) {
+	refreshContext ||= () => getHerdrContext(state.machine);
+	const results = await processDeferredCommands({ state, base, token, request, resolveSession, refreshContext, herdrCommand });
+	const response = await request(`/kanban/work/bridge/commands?bridgeId=${encodeURIComponent(state.bridgeId)}`, { base, token });
+	for (const command of Array.isArray(response.commands) ? response.commands : []) {
+		results.push(await handleCommand(command, { state, context, base, token, request, resolveSession, refreshContext, herdrCommand }));
+	}
+	return results;
+}
+
+export async function writeHookIdentity(input, {
+	paneId = process.env.HERDR_PANE_ID,
+	home = HOME,
+	getPane = async (id) => {
+		const output = await herdr(['pane', 'get', id]);
+		return JSON.parse(output)?.result?.pane || null;
+	},
+	getProcessIdentity = processIdentity,
+	getProcessStartedAt = processStartedAt,
+	saveHookIdentity = async (entry) => withStateLock(async (state) => {
+		state.hookSessions[`${entry.agent}:${entry.sessionId}`] = entry;
+	}),
+} = {}) {
+	const sessionId = input?.session_id || input?.sessionId;
+	const transcriptPath = input?.transcript_path || input?.transcriptPath;
+	let agent = String(input?.agent || process.env.HERDR_AGENT_KIND || '').toLowerCase();
+	if (!agent && typeof transcriptPath === 'string') {
+		if (transcriptPath.includes('/.codex/sessions/')) agent = 'codex';
+		else if (transcriptPath.includes('/.pi/agent/sessions/')) agent = 'pi';
+	}
+	if (!safeSessionId(sessionId) || !paneId || !['codex', 'pi'].includes(agent) || typeof transcriptPath !== 'string') {
+		throw new Error('Hook input must identify a supported agent session and transcript in a Herdr pane');
+	}
+	const pane = await getPane(paneId);
+	if (!pane || pane.pane_id !== paneId) throw new Error('HERDR_PANE_ID does not match the current Herdr pane');
+	if (String(pane.agent || '').toLowerCase() !== agent) throw new Error('Hook agent does not match the current Herdr pane');
+	const nativeSessionId = pane.agent_session?.kind === 'id' ? pane.agent_session.value : undefined;
+	if (nativeSessionId && nativeSessionId !== sessionId) throw new Error('Hook session ID does not match the current Herdr pane');
+	const root = agent === 'codex' ? path.join(home, '.codex', 'sessions') : agent === 'pi' ? path.join(home, '.pi', 'agent', 'sessions') : path.join(home, '.claude', 'projects');
+	const resolvedRoot = await realpath(root);
+	const resolvedTranscript = await realpath(transcriptPath);
+	if (!resolvedTranscript.startsWith(`${resolvedRoot}${path.sep}`) || !await transcriptHasIdentity(agent, resolvedTranscript, sessionId)) {
+		throw new Error('Hook transcript path does not match the exact session identity');
+	}
+	const terminalId = pane.terminal_id || null;
+	const processId = await getProcessIdentity({ pane_id: paneId, agent });
+	const processStartedAtValue = await getProcessStartedAt(processId);
+	if (!terminalId || !processId || !processStartedAtValue) throw new Error('Herdr did not provide a complete current process identity for this hook');
+	await saveHookIdentity({
+		agent, sessionId, transcriptPath: resolvedTranscript, paneId, terminalId, processId, processStartedAt: processStartedAtValue, registeredAt: nowIso(),
+	});
+	return { registered: true, paneId, agent, sessionId };
+}
+
+export async function registerHookFromStdin(input = process.stdin, maxBytes = 128 * 1024) {
+	const chunks = [];
+	let bytes = 0;
+	for await (const chunk of input) {
+		bytes += chunk.length;
+		if (bytes > maxBytes) throw new Error('Hook input exceeds size limit');
+		chunks.push(chunk);
+	}
+	const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+	return writeHookIdentity(value);
+}
+
+export async function runOnce({
+	dryRun = false,
+	getContext = getHerdrContext,
+	request = apiRequest,
+	herdrCommand = herdr,
+	notificationCommand = herdr,
+	getProcessIdentity = processIdentity,
+	resolveTranscript = transcriptFor,
+	base: suppliedBase,
+	token: suppliedToken,
+} = {}) {
+	let state;
+	if (dryRun) {
+		state = await readState();
+	} else await withStateLock(async (current) => {
+		current.machine = process.env.HERDR_WORK_MACHINE || current.machine || 'Local';
+		state = current;
+	});
+	const context = await getContext(state.machine);
+	state.serverSession = context.serverSession;
+	if (!dryRun) {
+		await withStateLock(async (current) => {
+			current.serverSession = context.serverSession;
+			Object.assign(state, current);
+		});
+	}
+	const wasBootstrapped = state.bootstrapComplete;
+	const existingTranscriptSources = new Set(Object.keys(state.transcripts));
+	const inventory = await buildInventory({ state, context, dryRun, getProcessIdentity, resolveTranscript });
+	if (dryRun) {
+		return { bridgeId: state.bridgeId, machine: state.machine, serverSession: context.serverSession, sessions: inventory.length, transcripts: inventory.filter((session) => session.transcriptAvailable).length, events: inventory.reduce((count, session) => count + session.events.length, 0) };
+	}
+	const token = suppliedToken || await requireToken();
+	const base = suppliedBase || baseUrl();
+	const syncResult = await syncInventory(inventory, { state, context, base, token, request });
+	await persistStateChanges(state);
+	if (wasBootstrapped && process.env.HERDR_WORK_NOTIFY === '1') {
+		const inventoryBySource = new Map(inventory.map((session) => [session.sourceId, session]));
+		const sessionByCardId = new Map((syncResult.sessions || []).map((session) => [session.cardId, inventoryBySource.get(session.sourceId)]));
+		const notified = new Set(state.notificationEventIds || []);
+		for (const addition of syncResult.eventsAdded || []) {
+			const session = sessionByCardId.get(addition.cardId);
+			const event = addition.event;
+			const notificationId = session ? `${session.sourceId}\0${event.id}` : null;
+		if (!session || !existingTranscriptSources.has(session.sourceId) || event.kind !== 'reply' || notified.has(notificationId) || notified.has(event.id)) continue;
+			notified.add(notificationId);
+			state.notificationEventIds = [...notified].slice(-3000);
+			await persistStateChanges(state);
+			await showReplyNotification({ terminal_title_stripped: session.title, agent: session.identity.agent }, event, notificationCommand);
+		}
+	}
+	await reconcileInterruptedCommands({ state, base, token });
+	const resolveSession = (sourceId, currentState, currentContext, expectedIdentity) =>
+		currentSessionFor(sourceId, currentState, currentContext, expectedIdentity, getProcessIdentity);
+	await pollCommands({ state, context, base, token, request, resolveSession, refreshContext: () => getContext(state.machine), herdrCommand });
+	await persistStateChanges(state);
+	return { bridgeId: state.bridgeId, sessions: inventory.length };
+}
+
+async function run() {
+	const args = new Set(process.argv.slice(2));
+	if (args.has('--hook')) {
+		const result = await registerHookFromStdin();
+		process.stdout.write(`${JSON.stringify(result)}\n`);
+		return;
+	}
+	if (args.has('--dry-run')) {
+		process.stdout.write(`${JSON.stringify(await runOnce({ dryRun: true }))}\n`);
+		return;
+	}
+	if (args.has('--once')) {
+		process.stdout.write(`${JSON.stringify(await runOnce())}\n`);
+		return;
+	}
+	while (true) {
+		try {
+			const result = await runOnce();
+			process.stdout.write(`${JSON.stringify({ at: nowIso(), ...result })}\n`);
+		} catch (error) {
+			process.stderr.write(`${nowIso()} bridge cycle failed: ${error.message}\n`);
+		}
+		await new Promise((resolve) => setTimeout(resolve, LOOP_INTERVAL_MS));
+	}
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+	run().catch((error) => {
+		process.stderr.write(`Herdr bridge failed: ${error.message}\n`);
+		process.exitCode = 1;
+	});
+}

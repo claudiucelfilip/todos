@@ -20,6 +20,7 @@ import { staggerIndex, usePresence, instantMotion, type Present } from '../lib/p
 import CardFace from './CardFace';
 import PhoneNav, { type PhoneColumn } from './PhoneNav';
 import Roll from './Roll';
+import { useWork } from '../lib/work';
 
 // Each column filters notes by a workflow label. Dragging replaces that label.
 
@@ -95,6 +96,7 @@ export default function Board({
   onPhoneTab,
 }: Props) {
   const store = useStore();
+  const work = useWork();
   const rootRef = useRef<HTMLElement>(null);
   const resizeAnimations = useRef<Animation[]>([]);
   const beforeColumns = phone ? [] : Array.from(
@@ -124,13 +126,14 @@ export default function Board({
   const columnOf = store.visibleColumn;
   const visible = boardColumns(store.labels, filter);
   const ORDER = visible.map((c) => c.status);
-  const shownCounts = Object.fromEntries(visible.map((c) => [c.status, columnOf(c.status).length]));
+  const workColumn = (status: string) => columnOf(status).filter((card) => work.passesFilter(card.id));
+  const shownCounts = Object.fromEntries(visible.map((c) => [c.status, workColumn(c.status).length]));
   // §4.4: archived matches appear in a temporary fourth group only while a query is active.
   const q = query.trim();
   const archivedMatches = q
     ? store.cards.filter(
         (c) =>
-          c.archivedAt && passesLabelFilter(c, filter) && searchMatches(c, query, store.labels),
+          c.archivedAt && passesLabelFilter(c, filter) && work.passesFilter(c.id) && searchMatches(c, query, store.labels),
       )
     : [];
   const phoneArchived = phoneTab === 'archived';
@@ -609,7 +612,7 @@ export default function Board({
             status={col.status}
             label={col.label}
             empty={col.empty}
-            cards={columnOf(col.status)}
+              cards={workColumn(col.status)}
             statusOf={statusOf}
             belongs={(id) => { const c = cardOf(id); return !!c && belongsToColumn(c, col.status); }}
             columnOrder={ORDER}

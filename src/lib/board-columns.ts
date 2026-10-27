@@ -3,6 +3,15 @@ import { INBOX_FILTER } from './labels';
 import type { Card, CardStatus, Label } from './types';
 
 export const DEFAULT_BOARD_LABELS = WORKFLOW_LABELS.map((l) => l.id);
+export const WORK_BOARD_LABELS = ['work:todo', 'work:active', 'work:following', 'work:done'];
+
+/** The Work room gets its lanes once; a saved selection always wins. */
+export function initialBoardSelection(isWorkRoom: boolean, savedFilter: string[] | null, labels: Label[]): string[] | null {
+  if (!isWorkRoom) return DEFAULT_BOARD_LABELS;
+  if (savedFilter) return savedFilter;
+  return WORK_BOARD_LABELS.every((id) => labels.some((label) => label.id === id)) ? WORK_BOARD_LABELS : null;
+}
+
 export function workflowColumn(key: string): CardStatus | null {
   return ['todo', 'doing', 'done'].includes(key) ? key as CardStatus : null;
 }

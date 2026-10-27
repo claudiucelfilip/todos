@@ -871,8 +871,12 @@ export const actions = {
     const i = beforeId ? rows.findIndex((c) => c.id === beforeId) : -1;
     const order = i < 0 ? (rows[rows.length - 1]?.order ?? -1) + 1 : i === 0 ? rows[0].order - 1 : (rows[i - 1].order + rows[i].order) / 2;
     pushUndo('move note');
-    commit(card, updateCard(card, { labels: [...new Set([...card.labels, column])], order }), 'labels');
-    showToast(`Added ${destination.name} to '${nameOf(card)}'`, { undo: undoTop });
+    const otherLabels = isFlowStage(destination) ? card.labels.filter(id => {
+      const own = state.board.labels.find(label => label.id === id);
+      return !own || !isFlowStage(own) || flowGroup(own) !== flowGroup(destination);
+    }) : card.labels;
+    commit(card, updateCard(card, { labels: [...new Set([...otherLabels, column])], order }), 'labels');
+    showToast(`${isFlowStage(destination) ? 'Moved to' : 'Added'} ${destination.name} ${isFlowStage(destination) ? '·' : 'to'} '${nameOf(card)}'`, { undo: undoTop });
   },
 
   /** Reorder within the workflow column and optional Someday region. */

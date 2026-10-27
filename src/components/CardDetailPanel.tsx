@@ -1,5 +1,6 @@
 import SherlockHandoff, { useNoteView } from './SherlockHandoff';
 import BotDelegation from './BotDelegation';
+import WorkPanel from './WorkPanel';
 import { useOutsideDismiss } from '../hooks/useOutsideDismiss';
 import { useDropdownPresence } from '../hooks/useDropdownPresence';
 import Ring from './Ring';
@@ -853,6 +854,8 @@ export default function CardDetailPanel({
           )}
         </div>
       </div>
+
+      {!ro && currentRoom()?.work && <WorkPanel key={`work:${card.id}`} card={card} />}
 
       <MarkdownBody
         ref={bodyRef}

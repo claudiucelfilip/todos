@@ -44,9 +44,10 @@
 .rooms .rooms-trailing { display: flex; align-items: center; gap: 4px; padding-left: 8px; }
 .rooms .rooms-current { display: grid; place-items: center; width: 20px; }
 .rooms .rooms-footer { flex: none; border-top: 1px solid var(--rooms-line); }
-.rooms .rooms-new { width: 100%; min-height: 52px; text-align: left; border-radius: 8px; color: var(--accent); font-weight: 500; }
+.rooms .rooms-new { width: 100%; min-height: 52px; text-align: left; border-radius: 8px; color: var(--ink); font-weight: 500; }
 .rooms .rooms-new .rooms-leading { color: inherit; }
-.rooms .rooms-new:hover { background: var(--seg-well); }
+.rooms .rooms-new:hover { background: var(--seg-well); color: var(--ink); }
+.rooms .rooms-new:focus-visible { outline-color: var(--ink); }
 .rooms .rooms-account { margin-left: var(--rooms-gutter); color: var(--muted); font: 400 12px/18px var(--font-mono); overflow-wrap: anywhere; }
 .rooms .rooms-account strong { font-weight: 500; color: var(--ink); }
 .rooms .rooms-preferences { display: flex; align-items: center; gap: 6px; margin-left: var(--rooms-gutter); padding-top: 8px; text-align: left; color: var(--muted); font-size: 12px; line-height: 18px; }

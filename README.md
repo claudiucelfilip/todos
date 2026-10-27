@@ -89,6 +89,7 @@ Todos can be the place work arrives, as well as the place you organise it.
 | **AI assistance** | Connect an optional compatible model server, including a local model, to help choose priorities or break an idea into steps. Review suggestions before applying them; additions have Undo. |
 | **Voice and sharing** | On a macOS server, set up [Apple Shortcuts](docs/development.md#siri-iphone-and-apple-watch) for Siri capture and the share sheet. A separate compatible model server adds richer spoken commands, including changes to existing notes. |
 | **A connected agent** | The optional [Sherlock connection](docs/development.md#sherlock-handoff) hands a note to a configured Slack agent and brings its reply back to the note. |
+| **Work workspace** | The optional [Herdr bridge](docs/development.md#work-workspace) turns agent sessions into private discussion cards, with filters for requests and unread replies. |
 | **Bot workspaces** | Give Sherlock, Claw and Lurch separate rooms for their tasks and recurring jobs. Ask a bot on a card, then read its reply on that same card. Bot tokens and webhook settings stay in the server's private data directory. |
 
 The [developer guide](docs/development.md) covers the APIs, sync model and integration setup. The [agent guide](shared/agents.md) includes authenticated request examples for tools that work outside the browser.

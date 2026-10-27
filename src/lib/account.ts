@@ -1,7 +1,7 @@
 import { revokeFiles } from './file-cache';
 import type { BoardSettings } from './types';
 
-export interface Room { id: string; name: string; owner: string; private: boolean; bot?: 'sherlock' | 'claw' | 'lurch'; members: string[] }
+export interface Room { id: string; name: string; owner: string; private: boolean; work?: boolean; bot?: 'sherlock' | 'claw' | 'lurch'; members: string[] }
 export interface Account { user: string; email?: string | null; personalRoom: string; rooms: Room[]; preferences: Partial<BoardSettings>; botDispatchEnabled?: Record<string, boolean> }
 let account: Account | null = null;
 let selectedRoom = '';

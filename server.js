@@ -80,6 +80,8 @@ import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { accountStore } from './shared/accounts.mjs';
+import { createWorkStore, WorkError } from './shared/work-store.mjs';
+import { WORK_STAGES, workLabels, projectWorkCard } from './shared/work-board.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(__dirname, 'dist');
@@ -492,6 +494,74 @@ function loadSecret(file) {
   return t;
 }
 const EXTERNAL_TOKEN = loadSecret(EXTERNAL_TOKEN_FILE);
+const WORK_ROOM = process.env.WORK_ENABLED === '1' && TODOS_USER ? accounts.ensureWork(TODOS_USER) : null;
+const WORK_TOKEN = WORK_ROOM ? loadSecret(path.join(DATA_DIR, 'work-bridge-token')) : '';
+const workStore = WORK_ROOM ? createWorkStore({ file: path.join(DATA_DIR, 'rooms', WORK_ROOM.id, 'work.json') }) : null;
+
+function projectWorkSessions(sessions) {
+  if (!WORK_ROOM) return;
+  return roomContext.run(WORK_ROOM.id, () => {
+    const source = sessions.flatMap(workLabels);
+    const labels = Object.values(kb.state.labels || {});
+    const byId = new Map(labels.map(label => [label.id, label]));
+    for (const label of [...WORK_STAGES, ...source]) byId.set(label.id, { ...byId.get(label.id), ...label });
+    const nextLabels = [...byId.values()];
+    const actions = diffLabels(labels, nextLabels, serverTs(), 'server');
+    for (const session of sessions) {
+      if (kb.state.meta?.[session.cardId]?.deleted) continue;
+      const before = kb.state.cards[session.cardId];
+      const after = projectWorkCard(session, before, nextLabels);
+      actions.push(...diffCards(before ? [before] : [], [after], serverTs(before?.updatedAt), 'server'));
+    }
+    if (actions.length) pushServer(actions);
+  });
+}
+
+async function workRoute(req, url, json) {
+  if (!workStore) return json({ error: 'Work tracking is not enabled.' }, 404);
+  const p = url.pathname, bridgeRoute = p.startsWith('/kanban/work/bridge/');
+  const requestedRoom = url.searchParams.get('room') || req.headers['x-todos-room'];
+  if (requestedRoom && requestedRoom !== WORK_ROOM.id) return json({ error: 'room_forbidden' }, 403);
+  if (bridgeRoute) {
+    if (!tokenIs(req, WORK_TOKEN) || crossSiteWrite(req, true)) return json({ error: 'unauthorized' }, 403);
+  } else {
+    const user = sessionUser(req);
+    if (viewer(req) || !(user && WORK_ROOM.members.includes(user)) && !tokenIs(req, API_TOKEN)) return json({ error: 'unauthorized' }, 403);
+    if (crossSiteWrite(req, true)) return json({ error: 'unauthorized' }, 403);
+    const hint = req.headers['x-todos-account'] || url.searchParams.get('account');
+    if (hint && user && hint !== user) return json({ error: 'account_changed' }, 409);
+  }
+  try {
+    if (req.method === 'GET') {
+      if (p === '/kanban/work') return json(workStore.overview());
+      if (p === '/kanban/work/conversation') return json(workStore.conversation(url.searchParams.get('id')));
+      if (p === '/kanban/work/bridge/commands') return json(workStore.commands(url.searchParams.get('bridgeId')));
+      return json({ error: 'not_found' }, 404);
+    }
+    if (req.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+    const parsed = await readJson(req, p === '/kanban/work/bridge/sync' ? 16 * 1024 * 1024 : 1_000_000);
+    if (parsed.error) return json({ error: parsed.error }, 400);
+    const body = parsed.body;
+    return await serialize(() => {
+      if (p === '/kanban/work/bridge/sync') {
+        const result = workStore.sync(body);
+        projectWorkSessions(result.sessions);
+        return json({ ok: true, ...result });
+      }
+      const methods = {
+        '/kanban/work/seen': 'markSeen', '/kanban/work/ask': 'ask',
+        '/kanban/work/open': 'open', '/kanban/work/check': 'check', '/kanban/work/cancel': 'cancel',
+        '/kanban/work/bridge/claim': 'claim', '/kanban/work/bridge/result': 'result',
+      };
+      const method = methods[p];
+      if (!method) return json({ error: 'not_found' }, 404);
+      return json(workStore[method](body));
+    });
+  } catch (error) {
+    if (error instanceof WorkError) return json({ error: error.message, code: error.code }, error.status || 400);
+    throw error;
+  }
+}
 
 // --------------------------- reminders (ntfy) --------------------------------
 // Every REMINDER_TICK_MS (15 s) and once on start (plus a precise timer for anything
@@ -1525,11 +1595,15 @@ function serveFile(req, res, p) {
 }
 
 // --------------------------- http server ------------------------------------
-function readBody(req) {
+function readBody(req, limit = Infinity) {
   return new Promise((resolve) => {
-    let d = '';
-    req.on('data', (c) => (d += c));
-    req.on('end', () => resolve(d));
+    let chunks = [], bytes = 0, tooLarge = false;
+    req.on('data', (c) => {
+      bytes += Buffer.byteLength(c);
+      if (bytes > limit) { tooLarge = true; chunks = []; }
+      else if (!tooLarge) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    });
+    req.on('end', () => resolve(tooLarge ? null : Buffer.concat(chunks).toString('utf8')));
     req.on('error', () => resolve(''));
   });
 }
@@ -1785,9 +1859,9 @@ h1{font-size:20px;font-weight:600;margin:0 0 6px}p{margin:0;color:var(--muted);f
 </style></head><body><main><h1>${text}</h1><p>Ask the owner for a new link.</p></main></body></html>`;
 }
 
-async function readJson(req) {
-  const raw = await readBody(req);
-  if (raw.length > 1_000_000) return { error: 'body too large' };
+async function readJson(req, limit = 1_000_000) {
+  const raw = await readBody(req, limit);
+  if (raw === null) return { error: 'body too large' };
   try {
     return { body: JSON.parse(raw || '{}') };
   } catch {
@@ -1816,6 +1890,7 @@ async function handleRequest(req, res) {
   };
 
   try {
+    if (p === '/kanban/work' || p.startsWith('/kanban/work/')) return await workRoute(req, url, json);
     if (p === '/kanban/capture') {
       const text = (body) => { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); res.end(body); };
       return captureRoute(req, url, json, text);
@@ -2381,6 +2456,7 @@ for (const name of ['claw', 'lurch']) {
   const room = accounts.bot(name)?.room;
   if (room) roomContext.run(room, () => { migratePendingBotAsks(); reconcileBotReplyLabels(); });
 }
+if (WORK_ROOM) projectWorkSessions(workStore.overview().sessions);
 
 server.listen(PORT, '0.0.0.0', () => {
   void checkAllReminders(); // once on start: sends what was missed while down (< 12 h late)
@@ -2391,7 +2467,7 @@ server.listen(PORT, '0.0.0.0', () => {
 function accountInfo(user) {
   const account = accounts.user(user);
   const enabled = new Set(process.env.BOT_DISPATCH_ENABLED === '1' ? ['sherlock', 'claw', 'lurch'] : String(process.env.BOT_DISPATCH_ENABLED || '').split(','));
-  return { user, email: account?.email || null, personalRoom: account?.personalRoom || 'personal', preferences: account?.preferences || {}, botDispatchEnabled: Object.fromEntries(['sherlock', 'claw', 'lurch'].map(name => [name, enabled.has(name)])), rooms: accounts.rooms(user).map(({ id, name, owner, private: personal, bot, members }) => ({ id, name, owner, private: personal, bot, members })) };
+  return { user, email: account?.email || null, personalRoom: account?.personalRoom || 'personal', preferences: account?.preferences || {}, botDispatchEnabled: Object.fromEntries(['sherlock', 'claw', 'lurch'].map(name => [name, enabled.has(name)])), rooms: accounts.rooms(user).map(({ id, name, owner, private: personal, bot, work, members }) => ({ id, name, owner, private: personal, bot, ...(work ? { work: true } : {}), members })) };
 }
 function roomTopic() {
   if (roomId() === 'personal') return NTFY_TOPIC;

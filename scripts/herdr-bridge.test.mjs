@@ -1,0 +1,721 @@
+import assert from 'node:assert/strict';
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+	buildInventory,
+	findAgentProcess,
+	handleCommand,
+	pollCommands,
+	reconcileInterruptedCommands,
+	runOnce,
+	sameIdentity,
+	sourceIdFor,
+	writeHookIdentity,
+} from './herdr-bridge.mjs';
+import { createWorkStore } from '../shared/work-store.mjs';
+import {
+	collectTranscriptEvents,
+	parseClaudeRecord,
+	parseCodexRecord,
+	parsePiRecord,
+} from '../shared/herdr-transcripts.mjs';
+
+const fallbackTime = '2026-10-26T12:00:00.000Z';
+
+function codexRecord(ordinal, id, role, text, timestamp = fallbackTime) {
+	return JSON.stringify({
+		type: 'response_item', ordinal, timestamp,
+		payload: {
+			type: 'message', id, role,
+			...(role === 'assistant' ? { phase: 'final_answer' } : {}),
+			content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }],
+		},
+	});
+}
+
+function fixtureContext(identity, state = 'idle') {
+	return {
+		serverSession: 'stable-herdr-server-session',
+		identity,
+		snapshot: {
+			version: '0.9.3', protocol: 22,
+			workspaces: [{ workspace_id: 'w1', label: 'Local' }],
+			tabs: [{ tab_id: 'w1:t1', label: 'Discussion' }],
+			panes: [{
+				pane_id: identity.paneId,
+				workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: identity.terminalId,
+				agent: identity.agent, agent_status: state, agent_session: { kind: 'id', value: identity.sessionId },
+				terminal_title_stripped: 'Bridge fixture', terminal_title: 'Bridge fixture',
+			}],
+			agents: [], layouts: [],
+		},
+	};
+}
+
+function inMemoryWorkRequest(work) {
+	return async (route, options = {}) => {
+		const url = new URL(route, 'http://todos.test');
+		const body = options.body || {};
+		if (url.pathname.endsWith('/bridge/sync')) return { ok: true, ...work.sync(body) };
+		if (url.pathname.endsWith('/bridge/commands')) return work.commands(url.searchParams.get('bridgeId'));
+		if (url.pathname.endsWith('/bridge/claim')) return work.claim(body);
+		if (url.pathname.endsWith('/bridge/result')) return work.result(body);
+		throw new Error(`Unexpected fake Work API route: ${url.pathname}`);
+	};
+}
+
+test('Claude parser includes real prompts and final text, excluding thinking and tool results', () => {
+	const user = parseClaudeRecord({
+		type: 'user', uuid: 'u1', timestamp: fallbackTime,
+		message: { role: 'user', content: 'Please check [this](https://example.test/item).' },
+	}, { sourceId: 's', fallbackTime });
+	const final = parseClaudeRecord({
+		type: 'assistant', uuid: 'a1', timestamp: fallbackTime,
+		message: { role: 'assistant', stop_reason: 'end_turn', content: [
+			{ type: 'thinking', thinking: 'private reasoning' },
+			{ type: 'text', text: 'The check is complete.' },
+		] },
+	}, { sourceId: 's', fallbackTime });
+	const intermediate = parseClaudeRecord({
+		type: 'assistant', uuid: 'a2', message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'text', text: 'not final' }] },
+	}, { sourceId: 's', fallbackTime });
+	const toolResult = parseClaudeRecord({
+		type: 'user', uuid: 'u2', message: { role: 'user', content: [{ type: 'tool_result', content: 'tool output' }] },
+	}, { sourceId: 's', fallbackTime });
+	assert.equal(user.kind, 'user');
+	assert.deepEqual(user.links, [{ title: 'this', url: 'https://example.test/item' }]);
+	assert.equal(final.kind, 'reply');
+	assert.equal(final.text, 'The check is complete.');
+	assert.equal(intermediate, null);
+	assert.equal(toolResult, null);
+});
+
+test('Claude incomplete assistant text is buffered until the user turn or an idle settle', async (t) => {
+	const directory = await mkdtemp(path.join(os.tmpdir(), 'herdr-claude-turn-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const file = path.join(directory, 'claude.jsonl');
+	const record = (uuid, text, stop_reason) => JSON.stringify({
+		type: 'assistant', uuid, timestamp: fallbackTime,
+		message: { role: 'assistant', ...(stop_reason === undefined ? {} : { stop_reason }), content: [{ type: 'text', text }] },
+	});
+	const user = JSON.stringify({ type: 'user', uuid: 'next-user', timestamp: fallbackTime, message: { role: 'user', content: 'Next prompt' } });
+	await writeFile(file, `${record('partial-1', 'An intermediate answer.', null)}\n${record('partial-2', 'The actual final answer.', undefined)}\n`);
+	let turn = await collectTranscriptEvents('claude', file, { sourceId: 'claude-session', fallbackTime });
+	assert.deepEqual(turn.events, []);
+	assert.equal(turn.pendingAssistant.text, 'The actual final answer.');
+	await appendFile(file, `${user}\n`);
+	turn = await collectTranscriptEvents('claude', file, { sourceId: 'claude-session', fallbackTime, previousState: turn, pendingAssistant: turn.pendingAssistant });
+	assert.deepEqual(turn.events.map((event) => [event.kind, event.text]), [['reply', 'The actual final answer.'], ['user', 'Next prompt']]);
+
+	const settleFile = path.join(directory, 'settled.jsonl');
+	await writeFile(settleFile, `${record('settled', 'Settled final text.', null)}\n`);
+	const settled = await collectTranscriptEvents('claude', settleFile, { sourceId: 'claude-session', fallbackTime, settled: true });
+	assert.deepEqual(settled.events.map((event) => event.text), ['Settled final text.']);
+});
+
+test('assistant needs-you tagging uses explicit action wording in the final paragraph only', () => {
+	const event = parseCodexRecord({
+		type: 'response_item', ordinal: 21, timestamp: fallbackTime,
+		payload: { type: 'message', id: 'action-needed', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'The build passed.\n\nPlease approve the deployment before I continue. See https://example.test/review?stage=ready.' }] },
+	}, { sourceId: 's', fallbackTime });
+	assert.equal(event.kind, 'reply');
+	assert.equal(event.needsYou, true);
+	const rhetorical = parseCodexRecord({
+		type: 'response_item', ordinal: 22, timestamp: fallbackTime,
+		payload: { type: 'message', id: 'rhetorical', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Would you look at this URL? https://example.test/path?can=you&approve=false' }] },
+	}, { sourceId: 's', fallbackTime });
+	assert.equal(rhetorical.kind, 'reply');
+	assert.equal(rhetorical.needsYou, undefined);
+	const earlierParagraph = parseCodexRecord({
+		type: 'response_item', ordinal: 23, timestamp: fallbackTime,
+		payload: { type: 'message', id: 'early-action', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Please approve the plan.\n\nThe work is complete.' }] },
+	}, { sourceId: 's', fallbackTime });
+	assert.equal(earlierParagraph.needsYou, undefined);
+});
+
+test('Codex parser accepts final output and user text, excluding reasoning and tool rows', () => {
+	const final = parseCodexRecord({
+		type: 'response_item', ordinal: 4, timestamp: fallbackTime,
+		payload: { type: 'message', id: 'c1', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Finished.' }] },
+	}, { sourceId: 's', fallbackTime });
+	const user = parseCodexRecord({
+		type: 'response_item', ordinal: 5,
+		payload: { type: 'message', id: 'c2', role: 'user', content: [{ type: 'input_text', text: 'User prompt.' }, { type: 'output_text', text: 'Additional prompt context.' }] },
+	}, { sourceId: 's', fallbackTime });
+	assert.equal(final.text, 'Finished.');
+	assert.equal(user.text, 'User prompt.\nAdditional prompt context.');
+	assert.equal(parseCodexRecord({ type: 'response_item', payload: { type: 'message', id: 'legacy', role: 'assistant', phase: 'final', content: [{ type: 'output_text', text: 'Legacy final.' }] } }, { sourceId: 's' }).text, 'Legacy final.');
+	assert.equal(parseCodexRecord({ type: 'response_item', payload: { type: 'reasoning', summary: 'secret' } }, { sourceId: 's' }), null);
+	assert.equal(parseCodexRecord({ type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: 'progress' }] } }, { sourceId: 's' }), null);
+	assert.equal(parseCodexRecord({ type: 'response_item', payload: { type: 'custom_tool_call', input: { text: 'secret' } } }, { sourceId: 's' }), null);
+});
+
+test('Pi parser keeps final text only and excludes thinking and tool calls', () => {
+	const final = parsePiRecord({
+		type: 'message', id: 'p1', timestamp: fallbackTime,
+		message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'thinking', thinking: 'private' }, { type: 'text', text: 'Pi finished.' }] },
+	}, { sourceId: 's', fallbackTime });
+	assert.equal(final.text, 'Pi finished.');
+	assert.equal(parsePiRecord({ type: 'message', message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: 'intermediate' }] } }, { sourceId: 's' }), null);
+	assert.equal(parsePiRecord({ type: 'message', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'toolCall', text: 'secret' }] } }, { sourceId: 's' }), null);
+});
+
+test('transcript reader keeps incomplete trailing JSON for the next poll', async (t) => {
+	const directory = await mkdtemp(path.join(os.tmpdir(), 'herdr-transcript-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const file = path.join(directory, 'transcript.jsonl');
+	const first = JSON.stringify({ type: 'response_item', ordinal: 1, payload: { type: 'message', role: 'user', content: [{ type: 'output_text', text: 'prompt' }] } });
+	await writeFile(file, `${first}\n{"type":"response_item"`);
+	const initial = await collectTranscriptEvents('codex', file, { sourceId: 's', fallbackTime });
+	assert.equal(initial.events.length, 1);
+	await writeFile(file, `${first}\n{"type":"response_item","ordinal":2,"payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"reply"}]}}\n`);
+	const next = await collectTranscriptEvents('codex', file, { sourceId: 's', previousState: initial, fallbackTime });
+	assert.deepEqual(next.events.map((event) => event.text), ['reply']);
+});
+
+test('bounded tail bootstrap starts at a JSONL boundary and keeps split UTF-8 for the next poll', async (t) => {
+	const directory = await mkdtemp(path.join(os.tmpdir(), 'herdr-transcript-tail-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const file = path.join(directory, 'transcript.jsonl');
+	const older = `${codexRecord(1, 'old', 'assistant', 'x'.repeat(700))}\n`;
+	const latest = `${codexRecord(2, 'recent', 'assistant', 'Recent 🧪 reply')}\n`;
+	await writeFile(file, `${older.repeat(8)}${latest}`);
+	const tail = await collectTranscriptEvents('codex', file, { sourceId: 's', fallbackTime, maxBytes: 1024 });
+	assert.deepEqual(tail.events.map((event) => event.text), ['Recent 🧪 reply']);
+	assert.ok(tail.offset > 0);
+
+	const partialFile = path.join(directory, 'partial.jsonl');
+	const record = Buffer.from(`${codexRecord(3, 'split', 'assistant', 'Café 🧪')}\n`);
+	const emojiOffset = record.indexOf(Buffer.from('🧪'));
+	await writeFile(partialFile, record.subarray(0, emojiOffset + 2));
+	const partial = await collectTranscriptEvents('codex', partialFile, { sourceId: 's', fallbackTime });
+	assert.equal(partial.events.length, 0);
+	await appendFile(partialFile, record.subarray(emojiOffset + 2));
+	const completed = await collectTranscriptEvents('codex', partialFile, { sourceId: 's', previousState: partial, fallbackTime });
+	assert.equal(completed.events[0].text, 'Café 🧪');
+});
+
+test('append reads advance sequentially over backlogs and mark oversized records once', async (t) => {
+	const directory = await mkdtemp(path.join(os.tmpdir(), 'herdr-transcript-backlog-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const file = path.join(directory, 'codex.jsonl');
+	const rows = [1, 2, 3, 4, 5].map((index) => `${codexRecord(index, `row-${index}`, 'assistant', `Reply ${index}`)}\n`);
+	await writeFile(file, rows.join(''));
+	let cursor = { offset: 0, partialLine: '', lineStart: 0, discardingLine: false };
+	const captured = [];
+	let batches = 0;
+	do {
+		const delta = await collectTranscriptEvents('codex', file, { sourceId: 's', fallbackTime, previousState: cursor, maxBytes: 100 });
+		captured.push(...delta.events.map((event) => event.text));
+		cursor = delta;
+		batches++;
+	} while (cursor.hasMore && batches < 20);
+	assert.deepEqual(captured, ['Reply 1', 'Reply 2', 'Reply 3', 'Reply 4', 'Reply 5']);
+	assert.ok(batches > 1);
+
+	const oversized = path.join(directory, 'oversized.jsonl');
+	await writeFile(oversized, `${'x'.repeat(400)}\n${codexRecord(6, 'after-gap', 'assistant', 'Reply after gap')}\n`);
+	cursor = { offset: 0, partialLine: '', lineStart: 0, discardingLine: false };
+	const gapEvents = [];
+	for (let i = 0; i < 10; i++) {
+		const delta = await collectTranscriptEvents('codex', oversized, { sourceId: 'oversized', fallbackTime, previousState: cursor, maxBytes: 64, maxLineBytes: 256 });
+		gapEvents.push(...delta.events);
+		cursor = delta;
+		if (!cursor.hasMore) break;
+	}
+	assert.equal(gapEvents.filter((event) => event.kind === 'note').length, 1);
+	assert.ok(gapEvents.some((event) => event.text === 'Reply after gap'));
+});
+
+test('source IDs persist across server restarts and differ between Herdr servers', () => {
+	const pane = { terminal_id: 'term', pane_id: 'w1:p1', agent: 'codex', agent_session: { value: 'session-1' } };
+	assert.equal(sourceIdFor('bridge', 'server-a', pane), sourceIdFor('bridge', 'server-a', pane));
+	assert.notEqual(sourceIdFor('bridge', 'server-a', pane), sourceIdFor('bridge', 'server-b', pane));
+	assert.notEqual(sourceIdFor('bridge', 'server-a', pane), sourceIdFor('bridge', 'server-a', { ...pane, agent_session: { value: 'session-2' } }));
+});
+
+test('Pi foreground identity checks both process name and argv0', () => {
+	assert.equal(findAgentProcess([{ name: 'node', argv0: '/opt/homebrew/bin/pi', pid: 7331 }], 'pi'), 7331);
+	assert.equal(findAgentProcess([{ name: 'pi', argv0: '/usr/bin/node', pid: 7332 }], 'pi'), 7332);
+	assert.equal(findAgentProcess([{ name: 'node', argv0: '/usr/bin/node', pid: 7333 }], 'pi'), null);
+});
+
+test('hook registration rejects a stale pane agent or conflicting native session ID', async () => {
+	let saves = 0;
+	const input = { agent: 'pi', session_id: 'hook-session', transcript_path: '/unused/session.jsonl' };
+	await assert.rejects(writeHookIdentity(input, {
+		paneId: 'w1:p1',
+		getPane: async () => ({ pane_id: 'w1:p1', terminal_id: 'term', agent: 'codex' }),
+		saveHookIdentity: async () => { saves++; },
+	}), /Hook agent does not match/);
+	await assert.rejects(writeHookIdentity(input, {
+		paneId: 'w1:p1',
+		getPane: async () => ({ pane_id: 'w1:p1', terminal_id: 'term', agent: 'pi', agent_session: { kind: 'id', value: 'native-session' } }),
+		saveHookIdentity: async () => { saves++; },
+	}), /Hook session ID does not match/);
+	assert.equal(saves, 0);
+});
+
+test('hook registration accepts a matching native Pi pane without agent_session metadata', async (t) => {
+	const directory = await mkdtemp(path.join(os.tmpdir(), 'herdr-hook-registration-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const sessionDirectory = path.join(directory, '.pi', 'agent', 'sessions');
+	await mkdir(sessionDirectory, { recursive: true });
+	const transcriptPath = path.join(sessionDirectory, '_hook-session.jsonl');
+	await writeFile(transcriptPath, `${JSON.stringify({ type: 'session', id: 'hook-session' })}\n`);
+	let saved;
+	const result = await writeHookIdentity({ agent: 'pi', session_id: 'hook-session', transcript_path: transcriptPath }, {
+		paneId: 'w1:p1', home: directory,
+		getPane: async () => ({ terminal_id: 'term-pi', pane_id: 'w1:p1', agent: 'pi' }),
+		getProcessIdentity: async (pane) => { assert.deepEqual(pane, { pane_id: 'w1:p1', agent: 'pi' }); return 7331; },
+		getProcessStartedAt: async (processId) => processId === 7331 ? 'Mon Oct 26 10:00:00 2026' : null,
+		saveHookIdentity: async (entry) => { saved = entry; },
+	});
+	assert.deepEqual(result, { registered: true, paneId: 'w1:p1', agent: 'pi', sessionId: 'hook-session' });
+	assert.equal(saved.terminalId, 'term-pi');
+	assert.equal(saved.sessionId, 'hook-session');
+});
+
+test('duplicate agent session IDs collapse to a stable primary pane and merge transcript events', async (t) => {
+	const directory = await mkdtemp(path.join(os.tmpdir(), 'herdr-duplicate-session-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const firstPath = path.join(directory, 'first.jsonl');
+	const secondPath = path.join(directory, 'second.jsonl');
+	await writeFile(firstPath, `${codexRecord(1, 'reply-a', 'assistant', 'First event.')}\n`);
+	await writeFile(secondPath, `${codexRecord(2, 'reply-b', 'assistant', 'Second event.')}\n`);
+	const basePane = {
+		workspace_id: 'w1', tab_id: 'w1:t1', agent: 'codex', agent_status: 'idle',
+		agent_session: { kind: 'id', value: 'shared-session' },
+	};
+	const paneA = { ...basePane, pane_id: 'w1:p10', terminal_id: 'term-a', terminal_title_stripped: 'Primary pane' };
+	const paneB = { ...basePane, pane_id: 'w1:p2', terminal_id: 'term-b', terminal_title_stripped: 'Other pane' };
+	const state = { bridgeId: 'bridge', transcripts: {}, hookSessions: {}, journal: {}, bootstrapComplete: false };
+	const inventory = await buildInventory({
+		state,
+		context: { serverSession: 'herdr', snapshot: {
+			workspaces: [{ workspace_id: 'w1', label: 'Local' }], tabs: [{ tab_id: 'w1:t1', label: 'Work' }],
+			panes: [paneB, paneA], agents: [], layouts: [],
+		} },
+		getProcessIdentity: async (pane) => pane.pane_id === paneA.pane_id ? 101 : 202,
+		resolveTranscript: async (pane) => pane.pane_id === paneA.pane_id ? firstPath : secondPath,
+	});
+	assert.equal(inventory.length, 1);
+	assert.equal(inventory[0].identity.paneId, 'w1:p10', 'the lexicographically first pane is the routing target');
+	assert.equal(inventory[0].identity.terminalId, 'term-a');
+	assert.equal(inventory[0].title, 'Primary pane');
+	assert.deepEqual(inventory[0].events.map((event) => event.text), ['First event.', 'Second event.']);
+	assert.equal(Object.keys(state.transcripts[inventory[0].sourceId].files).length, 2);
+});
+
+test('unsupported recognized agents remain visible without transcript parsing and unsafe asks are disabled', async () => {
+	const safe = { pane_id: 'w1:p1', terminal_id: 'gemini-term', workspace_id: 'w1', tab_id: 'w1:t1', agent: 'gemini', agent_status: 'idle', agent_session: { kind: 'id', value: 'gemini-session' } };
+	const unsafe = { pane_id: 'w1:p2', terminal_id: 'other-term', workspace_id: 'w1', tab_id: 'w1:t1', agent: 'opencode', agent_status: 'working' };
+	const state = { bridgeId: 'bridge', transcripts: {}, hookSessions: {}, journal: {}, bootstrapComplete: false };
+	let transcriptLookups = 0;
+	const inventory = await buildInventory({
+		state,
+		context: { serverSession: 'herdr', snapshot: {
+			workspaces: [{ workspace_id: 'w1', label: 'Local' }], tabs: [{ tab_id: 'w1:t1', label: 'Work' }],
+			panes: [safe, unsafe], agents: [], layouts: [],
+		} },
+		getProcessIdentity: async () => null,
+		resolveTranscript: async () => { transcriptLookups++; return null; },
+	});
+	assert.deepEqual(inventory.map((session) => session.agent), ['gemini', 'opencode']);
+	assert.equal(inventory[0].transcriptAvailable, false);
+	assert.equal(inventory[0].askEnabled, true);
+	assert.equal(inventory[1].transcriptAvailable, false);
+	assert.equal(inventory[1].askEnabled, false);
+	assert.ok(inventory[1].askDisabledReason);
+	assert.equal(transcriptLookups, 0, 'unsupported transcript formats are never inspected');
+});
+
+test('session identity rejects a replacement process even when pane and terminal are reused in the command', () => {
+	assert.equal(sameIdentity(
+		{ terminalId: 'term-1', sessionId: 's1', paneId: 'w1:p1', agent: 'codex', processId: 10 },
+		{ terminalId: 'term-1', sessionId: 's1', paneId: 'w1:p1', agent: 'codex', processId: 11 },
+	), false);
+	assert.equal(sameIdentity(
+		{ terminalId: 'term-1', paneId: 'w1:p1', agent: 'codex' },
+		{ terminalId: 'term-1', paneId: 'w1:p1', agent: 'codex' },
+	), false);
+	assert.equal(sameIdentity(
+		{ terminalId: 'term-1', paneId: 'w1:p1', agent: 'codex' },
+		{ terminalId: 'term-1', paneId: 'w1:p1', agent: 'codex', processId: 42 },
+		'open',
+	), true);
+});
+
+test('a fallback identity can be focused but cannot receive asks without session or process identity', async (t) => {
+	const { filename } = await withTempState(t);
+	const state = { version: 1, bridgeId: 'bridge-test', machine: 'Local', serverSession: 'test', hookSessions: {}, transcripts: {}, journal: {}, notificationEventIds: [], bootstrapComplete: true };
+	await writeFile(filename, JSON.stringify(state));
+	let claims = 0;
+	const identity = { terminalId: 'term-1', paneId: 'w1:p1', agent: 'pi' };
+	const result = await handleCommand({ requestId: 'unsafe', sourceId: 'source-1', kind: 'ask', identity, message: 'Continue' }, {
+		state,
+		refreshContext: async () => ({}),
+		resolveSession: async (sourceId) => ({ sourceId, identity, connected: true, state: 'idle' }),
+		request: async () => { claims++; return {}; },
+	});
+	assert.equal(result.reason, 'unsafe-identity');
+	assert.equal(claims, 0);
+	const opened = await handleCommand({ requestId: 'safe-open', sourceId: 'source-1', kind: 'open', identity }, {
+		state,
+		refreshContext: async () => ({}),
+		resolveSession: async (sourceId) => ({ sourceId, identity: { ...identity, processId: '999' }, connected: true, state: 'idle' }),
+		request: async (route) => route.endsWith('/claim') ? { command: { requestId: 'safe-open', sourceId: 'source-1', kind: 'open', identity } } : {},
+		herdrCommand: async (args) => { assert.deepEqual(args, ['agent', 'focus', 'w1:p1']); },
+	});
+	assert.equal(opened.reason, 'sent');
+});
+
+async function withTempState(t) {
+	const directory = await mkdtemp(path.join(os.tmpdir(), 'herdr-bridge-test-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const filename = path.join(directory, 'state.json');
+	const previous = process.env.HERDR_WORK_STATE;
+	process.env.HERDR_WORK_STATE = filename;
+	t.after(() => {
+		if (previous === undefined) delete process.env.HERDR_WORK_STATE;
+		else process.env.HERDR_WORK_STATE = previous;
+	});
+	return { directory, filename };
+}
+
+test('busy asks stay queued without claim; blocked asks fail without sending', async (t) => {
+	const { filename } = await withTempState(t);
+	const state = { version: 1, bridgeId: 'bridge-test', machine: 'Local', serverSession: 'socket-hash', hookSessions: {}, transcripts: {}, journal: {}, bootstrapComplete: true };
+	await writeFile(filename, JSON.stringify(state));
+	const identity = { terminalId: 'term-1', sessionId: 's1', paneId: 'w1:p1', agent: 'codex', processId: 10 };
+	let claimCount = 0;
+	let sendCount = 0;
+	let claimCommand;
+	const request = async (_route, options) => {
+		if (_route.endsWith('/claim')) { claimCount++; return { command: claimCommand }; }
+		return {};
+	};
+	const base = { sourceId: 'source-1', identity, kind: 'ask', requestId: 'busy-1', message: 'Continue' };
+	const busy = await handleCommand(base, {
+		state, context: {}, request, refreshContext: async () => ({}),
+		resolveSession: async () => ({ sourceId: 'source-1', identity, connected: true, state: 'working' }),
+	});
+	assert.equal(busy.reason, 'busy-queued');
+	assert.equal(claimCount, 0);
+	claimCommand = { ...base, requestId: 'blocked-1' };
+	const blocked = await handleCommand(claimCommand, {
+		state, context: {}, request,
+		refreshContext: async () => ({}),
+		herdrCommand: async () => { sendCount++; },
+			resolveSession: async () => ({ sourceId: 'source-1', identity, connected: true, state: 'blocked' }),
+	});
+	assert.equal(blocked.reason, 'blocked');
+	assert.equal(sendCount, 0);
+	assert.equal(claimCount, 2, 'the lease is renewed after claim before checking the blocked state');
+	assert.equal(state.journal['blocked-1'].status, 'failed');
+});
+
+test('changed session is never claimed; duplicate and interrupted claims are never resent', async (t) => {
+	const { filename } = await withTempState(t);
+	const state = { version: 1, bridgeId: 'bridge-test', machine: 'Local', serverSession: 'socket-hash', hookSessions: {}, transcripts: {}, journal: {}, bootstrapComplete: true };
+	await writeFile(filename, JSON.stringify(state));
+	const identity = { terminalId: 'term-1', sessionId: 's1', paneId: 'w1:p1', agent: 'codex', processId: 10 };
+	let calls = 0;
+	const command = { sourceId: 'source-1', identity, kind: 'ask', requestId: 'changed-1', message: 'Continue' };
+	const result = await handleCommand(command, {
+		state,
+		refreshContext: async () => ({}),
+		request: async () => { calls++; return {}; },
+		resolveSession: async () => ({ sourceId: 'source-1', identity: { ...identity, processId: 11 }, connected: true, agent: 'idle' }),
+	});
+	assert.equal(result.reason, 'identity-changed');
+	assert.equal(calls, 0);
+
+	state.journal['dup-1'] = { status: 'sent' };
+	const duplicate = await handleCommand({ ...command, requestId: 'dup-1' }, {
+		state,
+		refreshContext: async () => ({}),
+		request: async () => { calls++; return {}; },
+		herdrCommand: async () => { calls++; },
+	});
+	assert.equal(duplicate.reason, 'duplicate');
+	assert.equal(calls, 0);
+
+	state.journal['crash-1'] = { status: 'claimed', command };
+	await writeFile(filename, JSON.stringify(state));
+	const results = [];
+	await reconcileInterruptedCommands({
+		state,
+		request: async (_route, options) => { results.push(options.body.status); return {}; },
+	});
+	assert.deepEqual(results, ['unknown']);
+	assert.equal(state.journal['crash-1'].status, 'unknown');
+	assert.equal(calls, 0);
+});
+
+test('session replacement after claim is reported without sending the follow-up', async (t) => {
+	const { filename } = await withTempState(t);
+	const state = { version: 1, bridgeId: 'bridge-test', machine: 'Local', serverSession: 'socket-hash', hookSessions: {}, transcripts: {}, journal: {}, bootstrapComplete: true };
+	await writeFile(filename, JSON.stringify(state));
+	const identity = { terminalId: 'term-1', sessionId: 's1', paneId: 'w1:p1', agent: 'codex', processId: 10 };
+	const command = { sourceId: 'source-1', identity, kind: 'ask', requestId: 'replace-after-claim', message: 'Continue' };
+	let resolutions = 0;
+	let sends = 0;
+	const results = [];
+	const outcome = await handleCommand(command, {
+		state,
+		refreshContext: async () => ({}),
+		request: async (route, options) => {
+			if (route.endsWith('/claim')) return { command };
+			results.push(options.body.status);
+			return {};
+		},
+		resolveSession: async () => {
+			resolutions++;
+			return { sourceId: 'source-1', identity: { ...identity, processId: resolutions === 1 ? 10 : 11 }, connected: true, state: 'idle' };
+		},
+		herdrCommand: async () => { sends++; },
+	});
+	assert.equal(outcome.reason, 'identity-changed-after-claim');
+	assert.deepEqual(results, ['failed']);
+	assert.equal(sends, 0);
+});
+
+test('the command journal is durable before a safe send and duplicate delivery stays suppressed', async (t) => {
+	const { filename } = await withTempState(t);
+	const state = { version: 1, bridgeId: 'bridge-test', machine: 'Local', serverSession: 'socket-hash', hookSessions: {}, transcripts: {}, journal: {}, bootstrapComplete: true };
+	await writeFile(filename, JSON.stringify(state));
+	const identity = { terminalId: 'term-1', sessionId: 's1', paneId: 'w1:p1', agent: 'codex', processId: 10 };
+	const command = { sourceId: 'source-1', identity, kind: 'ask', requestId: 'safe-send', message: 'Continue' };
+	let sends = 0;
+	const results = [];
+	const dependencies = {
+		state,
+		refreshContext: async () => ({}),
+		request: async (route, options) => route.endsWith('/claim') ? { command } : (results.push(options.body.status), {}),
+		resolveSession: async () => ({ sourceId: 'source-1', identity, connected: true, state: 'idle' }),
+		herdrCommand: async () => {
+			const persisted = JSON.parse(await readFile(filename, 'utf8'));
+			assert.equal(persisted.journal['safe-send'].status, 'claimed');
+			sends++;
+		},
+	};
+	const first = await handleCommand(command, dependencies);
+	const second = await handleCommand(command, dependencies);
+	assert.equal(first.reason, 'sent');
+	assert.equal(second.reason, 'duplicate');
+	assert.equal(sends, 1);
+	assert.deepEqual(results, ['sent']);
+});
+
+test('an ask that becomes busy after claim remains deferred and sends once when idle', async (t) => {
+	const { filename } = await withTempState(t);
+	const state = { version: 1, bridgeId: 'bridge-test', machine: 'Local', serverSession: 'socket-hash', hookSessions: {}, transcripts: {}, journal: {}, bootstrapComplete: true };
+	await writeFile(filename, JSON.stringify(state));
+	const identity = { terminalId: 'term-1', sessionId: 's1', paneId: 'w1:p1', agent: 'codex', processId: 10 };
+	const command = { sourceId: 'source-1', identity, kind: 'ask', requestId: 'busy-race', message: 'Continue' };
+	let resolutions = 0;
+	let sends = 0;
+	const results = [];
+	const request = async (route, options = {}) => {
+		if (route.endsWith('/claim')) return { command };
+		if (route.includes('/commands?')) return { commands: [] };
+		results.push(options.body.status);
+		return {};
+	};
+	const resolveSession = async () => ({
+		sourceId: 'source-1', identity, connected: true,
+		state: ++resolutions === 2 ? 'working' : 'idle',
+	});
+	const first = await handleCommand(command, { state, request, resolveSession, refreshContext: async () => ({}), herdrCommand: async () => { sends++; } });
+	assert.equal(first.reason, 'busy-deferred');
+	assert.equal(state.journal['busy-race'].status, 'deferred');
+	assert.equal(sends, 0);
+	const later = await pollCommands({ state, request, resolveSession, refreshContext: async () => ({}), herdrCommand: async () => { sends++; } });
+	assert.equal(later[0].reason, 'sent');
+	assert.equal(state.journal['busy-race'].status, 'sent');
+	assert.equal(sends, 1);
+	assert.deepEqual(results, ['sent']);
+});
+
+test('fake Work API integration syncs transcript replies, prompts once, focuses, and rejects replaced sessions', async (t) => {
+	const { directory, filename: stateFile } = await withTempState(t);
+	const transcriptPath = path.join(directory, 'codex-session.jsonl');
+	await writeFile(transcriptPath, `${codexRecord(1, 'user-1', 'user', 'Please inspect the checkout.')}\n${codexRecord(2, 'reply-1', 'assistant', 'The first check is complete.')}\n`);
+	let clockNow = new Date(fallbackTime);
+	const work = createWorkStore({ file: path.join(directory, 'work-store.json'), now: () => clockNow });
+	const request = inMemoryWorkRequest(work);
+	let liveIdentity = { terminalId: 'term-live', sessionId: 'thread-live', paneId: 'w1:p1', agent: 'codex', processId: '1234' };
+	let context = fixtureContext(liveIdentity);
+	const herdrCalls = [];
+	let nextResponse = 3;
+	const herdrCommand = async (args) => {
+		herdrCalls.push(args);
+		if (args[1] === 'prompt') {
+			const at = new Date(Date.parse(fallbackTime) + 1000 * nextResponse).toISOString();
+			await appendFile(transcriptPath, `${codexRecord(nextResponse, `reply-${nextResponse}`, 'assistant', 'The follow-up is complete.', at)}\n`);
+			nextResponse++;
+		}
+	};
+	const dependencies = {
+		request,
+		herdrCommand,
+		getContext: async () => context,
+		getProcessIdentity: async () => Number(liveIdentity.processId),
+		resolveTranscript: async () => transcriptPath,
+		base: new URL('http://127.0.0.1'),
+		token: 'test-token',
+	};
+	const firstSync = await runOnce(dependencies);
+	assert.equal(firstSync.sessions, 1);
+	assert.equal(work.overview().sessions[0].transcriptAvailable, true);
+	const card = work.overview().sessions[0];
+	assert.equal(card.askEnabled, true);
+	assert.deepEqual(work.conversation(card.cardId).events.map((event) => event.text), [
+		'Please inspect the checkout.',
+		'The first check is complete.',
+	]);
+
+	work.ask({ id: card.cardId, requestId: 'integration-ask', message: 'Check one more thing.' });
+	const resolveSession = async (sourceId, _state, refreshedContext) => sourceId === card.sourceId
+		? { sourceId, identity: refreshedContext.identity || liveIdentity, agent: 'codex', state: 'idle', connected: true }
+		: null;
+	const refreshContext = async () => context;
+	const state = JSON.parse(await readFile(stateFile, 'utf8'));
+	const sent = await pollCommands({ state, context, request, resolveSession, refreshContext, herdrCommand });
+	assert.equal(sent[0].reason, 'sent');
+	assert.deepEqual(herdrCalls[0], ['agent', 'prompt', 'w1:p1', 'Check one more thing.']);
+	assert.equal(work.conversation(card.cardId).commands.find((command) => command.requestId === 'integration-ask').status, 'sent');
+	const replay = await pollCommands({ state, context, request, resolveSession, refreshContext, herdrCommand });
+	assert.deepEqual(replay, []);
+	assert.equal(herdrCalls.length, 1, 'a completed server command is not sent again');
+
+	clockNow = new Date(clockNow.getTime() + 1_000);
+	await runOnce(dependencies);
+	assert.equal(work.conversation(card.cardId).events.at(-1).text, 'The follow-up is complete.');
+	assert.equal(work.conversation(card.cardId).session.unread, 1);
+
+	work.open({ id: card.cardId, requestId: 'integration-open' });
+	const opened = await pollCommands({ state, context, request, resolveSession, refreshContext, herdrCommand });
+	assert.equal(opened[0].reason, 'sent');
+	assert.deepEqual(herdrCalls.at(-1), ['agent', 'focus', 'w1:p1']);
+
+	work.ask({ id: card.cardId, requestId: 'replace-before-claim', message: 'Do not send to a replacement.' });
+	liveIdentity = { ...liveIdentity, processId: '9999' };
+	context = fixtureContext(liveIdentity);
+	const rejected = await pollCommands({ state, context, request, resolveSession, refreshContext, herdrCommand });
+	assert.equal(rejected[0].reason, 'identity-changed');
+	await runOnce(dependencies);
+	assert.equal(work.conversation(card.cardId).commands.find((command) => command.requestId === 'replace-before-claim').status, 'failed');
+	assert.equal(herdrCalls.length, 2);
+
+	work.ask({ id: card.cardId, requestId: 'replace-after-claim', message: 'Do not send after a claimed replacement.' });
+	let refreshCount = 0;
+	const replacedAfterClaim = await pollCommands({
+		state,
+		context,
+		request,
+		resolveSession,
+		refreshContext: async () => {
+			refreshCount++;
+			return { identity: refreshCount >= 3 ? { ...liveIdentity, processId: '10000' } : liveIdentity };
+		},
+		herdrCommand,
+	});
+	assert.equal(replacedAfterClaim[0].reason, 'identity-changed-before-send');
+	assert.equal(work.conversation(card.cardId).commands.find((command) => command.requestId === 'replace-after-claim').status, 'failed');
+	assert.equal(herdrCalls.length, 2);
+});
+
+test('notifications use only server-confirmed new replies and skip bootstrap history', async (t) => {
+	const { directory } = await withTempState(t);
+	const priorNotify = process.env.HERDR_WORK_NOTIFY;
+	process.env.HERDR_WORK_NOTIFY = '1';
+	t.after(() => { if (priorNotify === undefined) delete process.env.HERDR_WORK_NOTIFY; else process.env.HERDR_WORK_NOTIFY = priorNotify; });
+	const transcriptPath = path.join(directory, 'codex-notify.jsonl');
+	await writeFile(transcriptPath, `${codexRecord(1, 'old-reply', 'assistant', 'Historical reply.')}\n`);
+	let clockNow = new Date(fallbackTime);
+	const work = createWorkStore({ file: path.join(directory, 'work-store.json'), now: () => clockNow });
+	const notifications = [];
+	const liveIdentity = { terminalId: 'notify-terminal', sessionId: 'notify-session', paneId: 'w1:p3', agent: 'codex', processId: '12345' };
+	const context = fixtureContext(liveIdentity);
+	const dependencies = {
+		request: inMemoryWorkRequest(work),
+		getContext: async () => context,
+		getProcessIdentity: async () => 12345,
+		resolveTranscript: async () => transcriptPath,
+		token: 'test-token', base: new URL('http://127.0.0.1'),
+		notificationCommand: async (args) => { notifications.push(args); },
+	};
+	await runOnce(dependencies);
+	assert.equal(notifications.length, 0, 'historical bootstrap replies do not notify');
+	await appendFile(transcriptPath, `${codexRecord(2, 'new-reply', 'assistant', 'A new reply.')}\n`);
+	clockNow = new Date(clockNow.getTime() + 1_000);
+	await runOnce(dependencies);
+	assert.equal(notifications.length, 1, 'only a reply returned in eventsAdded notifies');
+	await runOnce(dependencies);
+	assert.equal(notifications.length, 1, 'repeated syncs do not notify the same event again');
+	await writeFile(transcriptPath, `${codexRecord(1, 'replacement-history', 'assistant', 'A reply replayed after transcript replacement.') }\n`);
+	clockNow = new Date(clockNow.getTime() + 1_000);
+	await runOnce(dependencies);
+	assert.equal(notifications.length, 1, 'a transcript replacement is imported as history without a notification');
+});
+
+test('deferred claims renew across more than the 60 second server lease', async (t) => {
+	const { directory, filename } = await withTempState(t);
+	let clockNow = new Date(fallbackTime);
+	const work = createWorkStore({ file: path.join(directory, 'lease-store.json'), now: () => clockNow });
+	let identity = { terminalId: 'lease-terminal', sessionId: 'lease-session', paneId: 'w1:p2', agent: 'codex', processId: '2001' };
+	let connected = true;
+	let agentState = 'idle';
+	let context = fixtureContext(identity, agentState);
+	const request = inMemoryWorkRequest(work);
+	let sends = 0;
+	const herdrCommand = async () => { sends++; };
+	const session = (sourceId) => ({ sourceId, identity, agent: 'codex', state: agentState, connected });
+	const refreshContext = async () => context;
+	const resolveSession = async (sourceId) => session(sourceId);
+	const state = { version: 1, bridgeId: 'lease-bridge', machine: 'Local', serverSession: context.serverSession, hookSessions: {}, transcripts: {}, journal: {}, bootstrapComplete: true };
+	await writeFile(filename, JSON.stringify(state));
+	const bootstrap = work.sync({
+		bridgeId: state.bridgeId, machine: state.machine, serverSession: state.serverSession, completeInventory: true,
+		sessions: [{ sourceId: 'lease-source', identity, workspace: 'Local', tab: 'Lease', title: 'Lease test', agent: 'codex', state: 'idle', connected: true, transcriptAvailable: false, askEnabled: true, events: [] }],
+	});
+	const cardId = bootstrap.sessions[0].cardId;
+	work.ask({ id: cardId, requestId: 'lease-command', message: 'Wait until this is idle.' });
+	const command = work.commands(state.bridgeId).commands[0];
+	let resolves = 0;
+	const first = await handleCommand(command, {
+		state, request, refreshContext,
+		resolveSession: async (sourceId) => ({ ...session(sourceId), state: ++resolves === 2 ? 'working' : 'idle' }),
+		herdrCommand,
+	});
+	assert.equal(first.reason, 'busy-deferred');
+	assert.equal(state.journal['lease-command'].status, 'deferred');
+
+	for (let i = 0; i < 2; i++) {
+		clockNow = new Date(clockNow.getTime() + 50_000);
+		context = fixtureContext(identity, 'working');
+		agentState = 'working';
+		work.sync({
+			bridgeId: state.bridgeId, machine: state.machine, serverSession: state.serverSession, completeInventory: true,
+			sessions: [{ sourceId: 'lease-source', identity, workspace: 'Local', tab: 'Lease', title: 'Lease test', agent: 'codex', state: agentState, connected: true, transcriptAvailable: false, askEnabled: true, events: [] }],
+		});
+		await pollCommands({ state, context, request, resolveSession, refreshContext, herdrCommand });
+		assert.equal(work.conversation(cardId).commands.find((item) => item.requestId === 'lease-command').status, 'claimed');
+	}
+	assert.ok(clockNow.getTime() - Date.parse(fallbackTime) > 60_000);
+	clockNow = new Date(clockNow.getTime() + 20_000);
+	agentState = 'idle';
+	context = fixtureContext(identity, 'idle');
+	work.sync({
+		bridgeId: state.bridgeId, machine: state.machine, serverSession: state.serverSession, completeInventory: true,
+		sessions: [{ sourceId: 'lease-source', identity, workspace: 'Local', tab: 'Lease', title: 'Lease test', agent: 'codex', state: 'idle', connected: true, transcriptAvailable: false, askEnabled: true, events: [] }],
+	});
+	const delivered = await pollCommands({ state, context, request, resolveSession, refreshContext, herdrCommand });
+	assert.equal(delivered[0].reason, 'sent');
+	assert.equal(sends, 1);
+	assert.equal(work.conversation(cardId).commands.find((item) => item.requestId === 'lease-command').status, 'sent');
+});

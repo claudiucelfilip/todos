@@ -196,7 +196,7 @@ function RoomPanel({ trigger, closing, onClose, onOpenBots, onOpenSettings, onCh
           {rooms.map((room, index) => <div key={room.id} className={`rooms-row rooms-grid${room.id === active.id ? ' is-current' : ''}${!room.private && rooms[index - 1]?.private ? ' rooms-group-start' : ''}`}>
             <span className="rooms-leading"><RoomIdentity room={room} /></span>
             <button type="button" className="rooms-select" title={room.name} aria-current={room.id === active.id ? 'true' : undefined} data-initial-focus={room.id === active.id || undefined} disabled={busy} onClick={() => room.id === active.id ? onClose() : void run(async () => { await sync.sync(); await switchRoom(room.id); })}>
-              <strong>{room.name}</strong><small>{room.private ? 'Only you' : room.bot ? `Bot workspace${account.botDispatchEnabled?.[room.bot] ? '' : ' · pickup paused'}` : `${room.owner === account.user ? 'Owner · ' : ''}${room.members.length} ${room.members.length === 1 ? 'person' : 'people'}`}</small>
+              <strong>{room.name}</strong><small>{room.work ? 'Work workspace' : room.private ? 'Only you' : room.bot ? `Bot workspace${account.botDispatchEnabled?.[room.bot] ? '' : ' · pickup paused'}` : `${room.owner === account.user ? 'Owner · ' : ''}${room.members.length} ${room.members.length === 1 ? 'person' : 'people'}`}</small>
             </button>
             <div className="rooms-trailing">
               {room.id === active.id && <span className="rooms-current" aria-label="Current room"><RoomIcon name="check" /></span>}

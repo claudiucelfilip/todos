@@ -455,6 +455,47 @@ runtime `data/` directory outside Git and keep it across upgrades. Optional remi
 settings are `NTFY_SERVER` (default `https://ntfy.sh`) and `NTFY_TOPIC` (otherwise a
 random topic is created in `data/`). Restart the server when backend code changes.
 
+### Work workspace
+
+The optional Work workspace connects Herdr agent sessions to a private room owned by
+the server's `TODOS_USER`. Enable it by setting `WORK_ENABLED=1` alongside the normal
+server settings and restarting. The server creates the Work room and a bridge token in
+`DATA_DIR/work-bridge-token`; keep that file private. Copy the token securely to a
+private file on the Herdr Mac before installing the bridge.
+
+With Herdr running the session you want to connect, run the installer from this
+repository checkout on that Mac:
+
+```sh
+node scripts/install-work-bridge.mjs --install \
+  --base "$TODOS_BASE" \
+  --token-file /private/path/to/work-bridge-token \
+  --session default
+```
+
+Set `TODOS_BASE` to your server's HTTPS address and use the active Herdr session name.
+The installer sets up
+a macOS background bridge, adds Codex hooks, and installs the Pi extension. Claude
+sessions use their native identity. It makes backups when updating existing Codex hook
+settings.
+
+The bridge discovers sessions in the active Herdr session and adds workspace and tab
+labels automatically. Codex hooks register sessions at start and after a turn; an
+already-running Codex process may need a new trusted session before it loads the hooks.
+Pi registers at session start and after each turn. Claude needs no hook. The bridge
+reads recent user messages and final assistant replies from Claude, Codex, and Pi
+transcripts; tool output and reasoning are not shown, and it does not import full
+transcript history.
+
+Working sessions are placed in **In progress**; other new sessions start in
+**Following**. Move cards manually among **To do**, **In progress**, **Following**,
+and **Done**; those stage choices survive bridge refreshes. **Needs you** and
+**Unread** filter both the board and Notes without changing stages. **Check
+updates** queues a catch-up request only for sessions you select. The bridge may take
+a moment to deliver it; a delivered request does not prove that the agent checked
+project sources. Confirm the agent's reply in the conversation. **Open in Herdr** queues
+a focus request for the exact session and does not claim that the agent has replied.
+
 ### Sherlock handoff
 
 A connected personal account can ask Sherlock from any saved note’s editor. The optional

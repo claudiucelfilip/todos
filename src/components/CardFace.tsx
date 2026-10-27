@@ -20,6 +20,7 @@ import { linkify, plainText } from '../lib/linkify';
 import Ring from './Ring';
 import { MarkdownPreview } from './MarkdownBody';
 import { bodyLinks, displayTitle, firstImage, stripMd } from '../../shared/notes.mjs';
+import { WorkCardStatus } from './WorkPanel';
 
 // §5.1 card face (v6): title · excerpt | checklist · meta, with the ring in the top-right corner.
 // Tapping anywhere except the ring opens the card; desktop double-click on
@@ -104,7 +105,9 @@ function CardFace({
     const timer = setTimeout(() => setInlineItems(ordered), 240);
     return () => clearTimeout(timer);
   }, [card.items]);
-  const faceStatus = columnLabel ? (columnLabel.startsWith('workflow:') ? columnLabel.slice(9) : 'todo') : card.status;
+  const faceStatus = columnLabel
+    ? columnLabel.startsWith('workflow:') ? columnLabel.slice(9) : columnLabel.startsWith('work:') ? card.status : 'todo'
+    : card.status;
   const isDone = faceStatus === 'done';
 
   // Enter animation only for cards that appear after the first paint (§11.2).
@@ -438,6 +441,7 @@ function CardFace({
             {pills.slice(0, 2).map((l) => (
               <LabelPill key={l.id} label={l} />
             ))}
+            <WorkCardStatus cardId={card.id} />
             {pills.length > 2 && <span className="label-more">+{pills.length - 2}</span>}
             {isDone && card.completedAt && <span className="card-done-date">{relativeDate(card.completedAt)}</span>}
           </div>

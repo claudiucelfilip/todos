@@ -1,0 +1,114 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { accountStore } from '../shared/accounts.mjs';
+import { diffCards } from '../shared/merge.mjs';
+import { WORK_STAGES, projectWorkCard, workLabels } from '../shared/work-board.mjs';
+import { startServer, stopServer } from './test-server.mjs';
+
+test('Work projection preserves text, completion, and source-label identity', () => {
+  const session = { cardId: 'card-1', sourceId: 'source-1', bridgeId: 'bridge-1', workspaceId: 'w1', workspace: 'Workspace', tabId: 'w1:t1', tab: 'Task', title: 'Original task', state: 'working' };
+  let labels = [...WORK_STAGES, ...workLabels(session)];
+  const first = projectWorkCard(session, null, labels);
+  assert.equal(first.status, 'doing');
+  const finished = { ...first, title: 'My title', titleBy: 'user', notes: 'Keep my notes.', labels: ['work:done', ...workLabels(session).map(label => label.id)] };
+  const renamed = { ...session, title: 'Different source title', workspace: 'Renamed workspace', tab: 'Renamed tab', state: 'idle' };
+  labels = [...WORK_STAGES, ...workLabels(renamed)];
+  const after = projectWorkCard(renamed, finished, labels);
+  assert.equal(after.title, 'My title');
+  assert.equal(after.notes, 'Keep my notes.');
+  assert.equal(after.status, 'done');
+  assert.deepEqual(workLabels(session).map(label => label.id), workLabels(renamed).map(label => label.id));
+});
+
+test('Work API owns a private room and preserves routing, read-through and normal sync', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'todos-work-server-'));
+  const accounts = accountStore(dir, 'owner');
+  const shared = accounts.createRoom('owner', 'Shared');
+  accounts.register('guest', 'guest-password', accounts.invite('owner', shared.id));
+  const server = await startServer('server.js', { env: { DATA_DIR: dir, TODOS_USER: 'owner', TODOS_PASS: 'fixture-password', API_TOKEN: 'fixture-api', WORK_ENABLED: '1' } });
+  t.after(async () => { await stopServer(server.child); fs.rmSync(dir, { recursive: true, force: true }); });
+  const login = async (username, password) => {
+    const res = await fetch(server.base + '/kanban/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) });
+    assert.equal(res.status, 200);
+    return res.headers.getSetCookie()[0].split(';')[0];
+  };
+  const cookie = await login('owner', 'fixture-password');
+  const guest = await login('guest', 'guest-password');
+  const token = fs.readFileSync(path.join(dir, 'work-bridge-token'), 'utf8').trim();
+  const call = async (route, { body, headers = {}, cookie: session = cookie } = {}) => {
+    const res = await fetch(server.base + route, { method: body === undefined ? 'GET' : 'POST', headers: { ...(session ? { cookie: session } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const data = await res.json();
+    return { status: res.status, data };
+  };
+  const info = (await call('/kanban/account')).data;
+  const room = info.rooms.find(item => item.work);
+  assert.ok(room && room.private);
+  assert.equal((await call('/kanban/account', { cookie: guest })).data.rooms.some(item => item.work), false);
+  assert.equal((await call('/kanban/work', { cookie: '' })).status, 403);
+  assert.equal((await call('/kanban/work', { cookie: guest })).status, 403);
+  assert.equal((await call('/kanban/work?room=personal')).status, 403);
+  assert.equal((await call('/kanban/work', { headers: { Origin: 'https://untrusted.invalid' } })).status, 403);
+  assert.equal((await call('/kanban/work', { cookie: '', headers: { Authorization: `Bearer ${token}` } })).status, 403);
+  assert.equal((await call('/kanban/snapshot', { cookie: '', headers: { Authorization: `Bearer ${token}` } })).status, 401);
+  assert.equal((await call('/kanban/work/bridge/commands?bridgeId=local')).status, 403);
+  const workHeaders = { 'X-Todos-Room': room.id };
+  const board = () => call('/kanban/snapshot', { headers: workHeaders });
+  assert.deepEqual((await board()).data.labels.filter(label => label.flowStage).map(label => label.id).sort(), WORK_STAGES.map(label => label.id).sort());
+  const session = {
+    sourceId: 'local:discussion-1', title: 'Investigate page rendering', agent: 'codex',
+    workspaceId: 'w1', workspace: 'Website', tabId: 'w1:t1', tab: 'Rendering', state: 'idle',
+    identity: { paneId: 'w1:p1', terminalId: 'term-1', sessionId: 'discussion-1', agent: 'codex' },
+    connected: true, transcriptAvailable: true, askEnabled: true,
+    events: [{ id: 'first', kind: 'reply', text: 'Initial context.', at: '2026-10-26T09:00:00Z' }],
+  };
+  const syncBody = { bridgeId: 'local', machine: 'Desk', serverSession: 'herdr-default', completeInventory: true, sessions: [session] };
+  const sync = body => call('/kanban/work/bridge/sync', { cookie: '', headers: { Authorization: `Bearer ${token}` }, body });
+  assert.equal((await sync(syncBody)).status, 200);
+  let work = (await call('/kanban/work', { headers: workHeaders })).data;
+  assert.equal(work.sessions.length, 1);
+  assert.equal(work.sessions[0].unread, 0);
+  const id = work.sessions[0].cardId;
+  const card = (await board()).data.cards.find(item => item.id === id);
+  assert.ok(card.labels.includes('work:following'));
+  assert.equal((await call('/kanban/snapshot')).data.cards.length, 0);
+  const after = { ...card, title: 'My rendering work', titleBy: 'user', notes: 'My decision remains here.', labels: [...card.labels.filter(label => !label.startsWith('work:following')), 'work:done'] };
+  const actions = diffCards([card], [after], new Date().toISOString(), 'fixture');
+  assert.equal((await call('/kanban/push', { headers: workHeaders, body: { deviceId: 'fixture', actions } })).status, 200);
+  const reply = { id: 'second', kind: 'reply', text: 'Ready for review.', at: '2026-10-26T10:00:00Z' };
+  session.events = [reply];
+  session.title = 'Source renamed';
+  assert.equal((await sync(syncBody)).status, 200);
+  work = (await call('/kanban/work')).data;
+  assert.equal(work.sessions[0].unread, 1);
+  let current = (await board()).data.cards.find(item => item.id === id);
+  assert.equal(current.title, 'My rendering work'); assert.equal(current.notes, after.notes); assert.equal(current.status, 'done');
+  const through = work.sessions[0].latestSeq;
+  session.events = [{ ...reply, id: 'third', text: 'Another result.', at: '2026-10-26T11:00:00Z' }];
+  await sync(syncBody);
+  await call('/kanban/work/seen', { body: { id, through } });
+  assert.equal((await call('/kanban/work')).data.sessions[0].unread, 1);
+  const ask = { id, requestId: 'ask-1', message: 'Please explain the result.' };
+  assert.equal((await call('/kanban/work/ask', { body: ask })).status, 200);
+  assert.equal((await call('/kanban/work/ask', { body: ask })).status, 200);
+  assert.equal((await call('/kanban/work/ask', { body: { ...ask, message: 'Different question.' } })).status, 409);
+  const bridge = (route, body) => call('/kanban/work/bridge/' + route, { cookie: '', headers: { Authorization: `Bearer ${token}` }, ...(body ? { body } : {}) });
+  const command = (await bridge('commands?bridgeId=local')).data.commands[0];
+  assert.equal(command.sourceId, session.sourceId);
+  assert.equal(command.identity.agent, 'codex');
+  const claim = await bridge('claim', { bridgeId: 'local', requestId: 'ask-1' });
+  assert.equal(claim.status, 200);
+  assert.equal((await bridge('result', { bridgeId: 'local', requestId: 'ask-1', status: 'sent' })).status, 200);
+  assert.equal((await bridge('commands?bridgeId=local')).data.commands.length, 0);
+  const conv = (await call('/kanban/work/conversation?id=' + id)).data;
+  assert.equal(conv.commands[0].status, 'sent');
+  assert.equal(conv.events.at(-1).text, 'Another result.');
+  await sync({ ...syncBody, sessions: [] });
+  assert.equal((await call('/kanban/work')).data.sessions[0].state, 'offline');
+  current = (await board()).data.cards.find(item => item.id === id);
+  assert.equal(current.status, 'done');
+  const malformed = await fetch(server.base + '/kanban/work/ask', { method: 'POST', headers: { cookie, 'Content-Type': 'application/json' }, body: '{broken' });
+  assert.equal(malformed.status, 400);
+});

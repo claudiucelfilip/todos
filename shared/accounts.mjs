@@ -105,6 +105,15 @@ export function accountStore(dir, owner) {
       save();
       return { name, ...data.bots[name], token };
     },
+    ensureWork(username) {
+      if (!this.user(username)) throw new Error('Unknown Work owner.');
+      const existing = this.rooms(username).find(room => room.work && room.owner === username);
+      if (existing) return existing;
+      const id = crypto.randomUUID();
+      data.rooms[id] = { id, name: 'Work', owner: username, private: true, work: true, members: [username] };
+      save();
+      return data.rooms[id];
+    },
     verify(username, password) {
       const saved = this.user(username)?.password;
       if (!saved || typeof password !== 'string' || password.length > 1024) return false;
