@@ -225,7 +225,7 @@ export async function installPlan(plan, deps = {}) {
 	const uid = deps.uid ?? process.getuid?.();
 	if (!Number.isInteger(uid)) throw new Error('Could not determine the current macOS user id for launchctl');
 	const domain = `gui/${uid}`;
-	await execFile('launchctl', ['bootout', domain, plan.paths.plistPath], { timeout: 10_000 }).catch((error) => {
+	await execFile('launchctl', ['bootout', `${domain}/${LABEL}`], { timeout: 10_000 }).catch((error) => {
 		if (/could not find|not found|no such process|service is not loaded/i.test(`${error.stderr || ''} ${error.message || ''}`)) return;
 		throw error;
 	});

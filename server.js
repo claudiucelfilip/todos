@@ -103,6 +103,7 @@ const EXTERNAL_TOKEN_FILE = path.join(DATA_DIR, 'external-token');
 const SESSION_SECRET_FILE = path.join(DATA_DIR, 'session-secret');
 const TODOS_USER = process.env.TODOS_USER || '';
 const TODOS_PASS = process.env.TODOS_PASS || '';
+const WORK_OWNER = process.env.WORK_OWNER || TODOS_USER;
 const KEEP_DAYS = 30;
 
 const accounts = accountStore(DATA_DIR, TODOS_USER);
@@ -494,7 +495,7 @@ function loadSecret(file) {
   return t;
 }
 const EXTERNAL_TOKEN = loadSecret(EXTERNAL_TOKEN_FILE);
-const WORK_ROOM = process.env.WORK_ENABLED === '1' && TODOS_USER ? accounts.ensureWork(TODOS_USER) : null;
+const WORK_ROOM = process.env.WORK_ENABLED === '1' ? accounts.ensureWork(WORK_OWNER) : null;
 const WORK_TOKEN = WORK_ROOM ? loadSecret(path.join(DATA_DIR, 'work-bridge-token')) : '';
 const workStore = WORK_ROOM ? createWorkStore({ file: path.join(DATA_DIR, 'rooms', WORK_ROOM.id, 'work.json') }) : null;
 

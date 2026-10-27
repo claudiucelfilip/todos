@@ -458,7 +458,9 @@ random topic is created in `data/`). Restart the server when backend code change
 ### Work workspace
 
 The optional Work workspace connects Herdr agent sessions to a private room owned by
-the server's `TODOS_USER`. Enable it by setting `WORK_ENABLED=1` alongside the normal
+the server's `WORK_OWNER` account (defaults to `TODOS_USER`). Set `WORK_OWNER` to the
+username of the account you use in the browser when it differs from the bootstrap login.
+Enable it by setting `WORK_ENABLED=1` alongside the normal
 server settings and restarting. The server creates the Work room and a bridge token in
 `DATA_DIR/work-bridge-token`; keep that file private. Copy the token securely to a
 private file on the Herdr Mac before installing the bridge.

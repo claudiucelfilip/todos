@@ -655,6 +655,7 @@ test('notifications use only server-confirmed new replies and skip bootstrap his
 	clockNow = new Date(clockNow.getTime() + 1_000);
 	await runOnce(dependencies);
 	assert.equal(notifications.length, 1, 'only a reply returned in eventsAdded notifies');
+	assert.deepEqual(notifications[0], ['notification', 'show', 'Todos · codex · Local / Discussion', '--body', 'Bridge fixture', '--sound', 'done']);
 	await runOnce(dependencies);
 	assert.equal(notifications.length, 1, 'repeated syncs do not notify the same event again');
 	await writeFile(transcriptPath, `${codexRecord(1, 'replacement-history', 'assistant', 'A reply replayed after transcript replacement.') }\n`);

@@ -119,6 +119,7 @@ test('install writes only fixture files with mode 0600, backs up existing user c
 	const result = await installPlan(plan, { home, uid: 501, execFile: async (command, args) => { calls.push([command, args]); return { stdout: 'state = running\n' }; } });
 	assert.equal(result.state, 'running');
 	assert.deepEqual(calls.map((call) => call[1][0]), ['bootout', 'bootstrap', 'print']);
+	assert.deepEqual(calls[0][1], ['bootout', 'gui/501/org.clawdiu.todos-work-bridge']);
 	assert.ok(calls.every(([command, args]) => command === 'launchctl' && (args.at(-1).includes('org.clawdiu.todos-work-bridge') || args[1].includes('org.clawdiu.todos-work-bridge'))));
 	assert.equal((await readFile(plan.paths.tokenFile, 'utf8')), 'test-token-content');
 	assert.equal((await stat(plan.paths.tokenFile)).mode & 0o777, 0o600);

@@ -414,9 +414,10 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 	return inventory;
 }
 
-async function showReplyNotification(pane, event, notificationCommand = herdr) {
-	const title = String(pane.terminal_title_stripped || pane.terminal_title || pane.agent).slice(0, 100);
-	await notificationCommand(['notification', 'show', `Todos · ${title}`, '--body', 'New reply', '--sound', 'done']).catch(() => {});
+async function showReplyNotification(session, notificationCommand = herdr) {
+	const title = `Todos · ${session.agent} · ${session.workspace} / ${session.tab}`.slice(0, 160);
+	const body = String(session.title || 'New reply').slice(0, 140);
+	await notificationCommand(['notification', 'show', title, '--body', body, '--sound', 'done']).catch(() => {});
 }
 
 async function requireToken() {
@@ -797,11 +798,11 @@ export async function runOnce({
 			const session = sessionByCardId.get(addition.cardId);
 			const event = addition.event;
 			const notificationId = session ? `${session.sourceId}\0${event.id}` : null;
-		if (!session || !existingTranscriptSources.has(session.sourceId) || event.kind !== 'reply' || notified.has(notificationId) || notified.has(event.id)) continue;
+			if (!session || !existingTranscriptSources.has(session.sourceId) || event.kind !== 'reply' || notified.has(notificationId) || notified.has(event.id)) continue;
 			notified.add(notificationId);
 			state.notificationEventIds = [...notified].slice(-3000);
 			await persistStateChanges(state);
-			await showReplyNotification({ terminal_title_stripped: session.title, agent: session.identity.agent }, event, notificationCommand);
+			await showReplyNotification(session, notificationCommand);
 		}
 	}
 	await reconcileInterruptedCommands({ state, base, token });
