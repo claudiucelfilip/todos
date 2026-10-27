@@ -19,6 +19,7 @@
 .work-connection-details dd { min-width: 0; margin: 0; color: var(--ink); overflow-wrap: anywhere; }
 .work-connection-details code { font: 400 10px/15px var(--font-mono); }
 .work-summary, .work-latest-request { margin: 0; padding: 10px 12px; border-left: 2px solid var(--accent); border-radius: 0 var(--r-control) var(--r-control) 0; background: var(--work-surface); color: var(--ink); font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.work-summary strong { display: block; margin-bottom: 3px; color: var(--work-muted); font: 500 10px/15px var(--font-mono); text-transform: uppercase; }
 .work-latest-request { border-left-color: var(--line-2); }
 .work-latest-request strong { display: block; margin-bottom: 3px; color: var(--work-muted); font: 500 10px/15px var(--font-mono); text-transform: uppercase; }
 .work-panel-actions { display: flex; flex-wrap: wrap; gap: 8px; }

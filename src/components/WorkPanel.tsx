@@ -15,7 +15,7 @@ const safeWorkLink = (value: string) => {
   return !url.username && !url.password;
 };
 const previewText = (value: string, limit: number) => {
-  const text = plainText(value).replace(/https?:\/\/\S+/g, 'link').replace(/\s+/g, ' ').trim();
+  const text = stripMd(plainText(value)).replace(/https?:\/\/\S+/g, 'link').replace(/\s+/g, ' ').trim();
   return text.length > limit ? `${text.slice(0, limit).trimEnd()}…` : text;
 };
 
@@ -115,7 +115,7 @@ export default function WorkPanel({ card }: { card: Card }) {
         {session.identity.sessionId && <><dt>Session ID</dt><dd><code>{session.identity.sessionId}</code></dd></>}
       </dl>
     </details>
-    {session.summary && <p className="work-summary" title={session.summary}>{previewText(session.summary, 280)}</p>}
+    {session.summary && <p className="work-summary" title={session.summary}><strong>Latest reply</strong>{previewText(session.summary, 220)}</p>}
     {session.latestRequest && <p className="work-latest-request" title={session.latestRequest}><strong>Latest request</strong>{previewText(session.latestRequest, 180)}</p>}
     <div className="work-panel-actions">
       <button type="button" className="work-button work-primary" disabled={busy || !!targetReason} title={targetReason || 'Open the connected discussion in Herdr'} onClick={open}>Open original</button>

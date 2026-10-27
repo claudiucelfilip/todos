@@ -23,9 +23,9 @@ export function boardColumns(labels: Label[], selected: string[]) {
     })];
   const columns = ordered.filter((l) => selected.includes(l.id)).map((l) => ({
     status: l.id.startsWith('workflow:') ? l.id.slice(9) : l.id,
-    label: l.name, labelId: l.id, empty: `No notes labelled ${l.name}.`,
+    label: l.name, labelId: l.id, empty: `No cards in ${l.name}.`,
   }));
-  if (selected.includes(INBOX_FILTER)) columns.push({ status: INBOX_FILTER, label: 'Inbox', labelId: INBOX_FILTER, empty: 'No unlabelled notes.' });
+  if (selected.includes(INBOX_FILTER)) columns.push({ status: INBOX_FILTER, label: 'Inbox', labelId: INBOX_FILTER, empty: 'No unlabelled cards.' });
   return columns;
 }
 export function belongsToColumn(card: Card, key: string): boolean {
