@@ -155,18 +155,11 @@
 .app.desktop .banners {
   grid-column: 1 / -1;
 }
-:root .app.desktop .topbar:has(> .work-toolbar) {
+:root .app.desktop .topbar:has(> .activity-toolbar) {
   height: auto;
   min-height: 84px;
 }
-.topbar > .work-toolbar {
-  width: 100%;
-  max-width: 1400px;
-  margin: 12px auto 0;
-  background: var(--surface-2);
-  border-color: var(--line-2);
-}
-.app.desktop:has(.topbar > .work-toolbar) .notes-scroll {
+.app.desktop:has(.topbar > .activity-toolbar) .notes-scroll {
   padding-top: calc(var(--header-h, 142px) + 44px);
 }
 .app.desktop .board {
@@ -188,10 +181,6 @@
 @media (max-width: 899px) {
   .app.phone {
     padding: 0;
-  }
-  .topbar > .work-toolbar {
-    width: 100%;
-    margin-top: 8px;
   }
 }
 @media (min-width: 900px) and (max-width: 1319px) {

@@ -498,6 +498,12 @@ a moment to deliver it; a delivered request does not prove that the agent checke
 project sources. Confirm the agent's reply in the conversation. **Open in Herdr** queues
 a focus request for the exact session and does not claim that the agent has replied.
 
+The activity controls use shared `ActivityToolbar` and `SelectionMenu` components.
+They accept filter counts, card choices, and action callbacks; `WorkToolbar` adapts the
+Herdr connection to those components. New connectors can reuse the controls without
+exposing session IDs or Herdr-specific wording. Activity currently appears in Work,
+which is the first room with an activity provider; other rooms keep their existing UI.
+
 ### Sherlock handoff
 
 A connected personal account can ask Sherlock from any saved note’s editor. The optional

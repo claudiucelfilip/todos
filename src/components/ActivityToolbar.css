@@ -1,0 +1,45 @@
+.activity-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  width: 100%;
+  max-width: 1400px;
+  margin: 8px auto 0;
+  color: var(--on-accent, var(--ink));
+}
+.activity-filters, .activity-actions { display: flex; align-items: center; gap: 4px; }
+.activity-filter, .activity-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: 500 13px/18px var(--font-ui);
+  cursor: pointer;
+}
+.activity-filter[aria-pressed="true"] { border-bottom-color: currentColor; }
+.activity-filter span { font-variant-numeric: tabular-nums; opacity: 0.72; }
+.activity-action { border: 1px solid color-mix(in srgb, currentColor 32%, transparent); }
+.activity-action:disabled { opacity: 0.45; cursor: not-allowed; }
+.activity-status { padding: 0 8px; font-size: 12px; }
+.activity-feedback { flex-basis: 100%; margin: 4px 12px 0; font-size: 13px; line-height: 20px; }
+.activity-error { font-weight: 600; }
+.activity-toolbar :is(button):focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+@media (hover: hover) and (pointer: fine) {
+  .activity-toolbar button:not(:disabled):hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+}
+@media (max-width: 899px) {
+  .activity-toolbar { gap: 4px; margin-top: 4px; }
+  .activity-filters { width: 100%; overflow-x: auto; scrollbar-width: none; }
+  .activity-filter { flex: none; padding: 8px; min-height: 40px; white-space: nowrap; }
+  .activity-actions { width: 100%; justify-content: space-between; }
+  .activity-action { min-height: 40px; padding: 8px 10px; }
+}

@@ -1,0 +1,47 @@
+.selection-menu-anchor { position: relative; }
+.selection-menu-anchor .label-filter-btn { cursor: pointer; }
+.selection-menu-anchor .label-filter-btn svg { flex: none; }
+.label-pop.selection-menu {
+  box-sizing: border-box;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 380px;
+  max-width: calc(100vw - 24px);
+  padding: 8px;
+  overflow-x: hidden;
+}
+.selection-menu-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 2px 4px; }
+.selection-menu-head h2 { min-width: 0; margin: 0; color: var(--ink); font: 600 14px/20px var(--font-ui); }
+:root .selection-menu-head button { display: grid; place-items: center; width: 44px; height: 44px; min-height: 44px; flex: none; padding: 0; border: 0; border-radius: var(--r-control); background: transparent; color: var(--ink); font: 400 22px/1 var(--font-ui); cursor: pointer; }
+.selection-menu-head button:hover { background: var(--track); color: var(--ink); }
+.selection-menu-search { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--r-control); background: var(--bg); color: var(--muted); }
+.selection-menu-search-icon { flex: none; }
+.selection-menu-search input { box-sizing: border-box; width: 100%; min-width: 0; height: 36px; padding: 0; border: 0; outline: 0; background: transparent; color: var(--ink); font: 400 13px/20px var(--font-ui); }
+.selection-menu-search input::placeholder { color: var(--placeholder); }
+.selection-menu-search:focus-within { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
+.selection-menu-actions { display: flex; justify-content: space-between; gap: 8px; padding: 0 4px 6px; border-bottom: 1px solid var(--line); }
+.selection-menu-actions button, .selection-menu-footer button { min-height: 32px; padding: 0 9px; border: 0; border-radius: var(--r-control); background: transparent; color: var(--ink); font: 500 12px/18px var(--font-ui); cursor: pointer; }
+.selection-menu-actions button:hover, .selection-menu-footer button:hover { background: var(--track); }
+.selection-menu-actions button:disabled { color: var(--muted); cursor: default; opacity: 0.55; }
+.selection-menu-list { display: grid; gap: 2px; min-height: 0; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.selection-menu-item { display: flex; align-items: start; gap: 10px; min-height: 44px; padding: 7px 8px; border-radius: var(--r-control); color: var(--ink); cursor: pointer; }
+.selection-menu-item:hover { background: var(--track); }
+.selection-menu-item input { width: 16px; height: 16px; flex: none; margin: 2px 0 0; accent-color: var(--accent); }
+.selection-menu-copy { display: grid; gap: 2px; min-width: 0; }
+.selection-menu-copy strong { overflow: hidden; color: var(--ink); font: 500 13px/18px var(--font-ui); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; }
+.selection-menu-copy > span, .selection-menu-copy small { overflow-wrap: anywhere; color: var(--muted); font: 400 11px/16px var(--font-ui); }
+.selection-menu-copy small { color: var(--control-danger, var(--muted)); }
+.selection-menu-item.is-disabled { cursor: not-allowed; opacity: 0.72; }
+.selection-menu-item.is-disabled:hover { background: transparent; }
+.selection-menu-empty { padding: 12px 8px; color: var(--muted); font: 400 12px/18px var(--font-ui); }
+.selection-menu-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 4px 0; border-top: 1px solid var(--line); }
+.selection-menu-footer span { color: var(--muted); font: 400 11px/16px var(--font-mono); }
+.selection-menu-footer .selection-menu-done { border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+.selection-menu :is(button, input):focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+:root .selection-menu-search input:focus-visible { outline: 0; box-shadow: none; }
+@media (max-width: 899px) {
+  .label-pop.selection-menu { width: min(380px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); padding: 8px; }
+  .selection-menu-item { min-height: 48px; }
+}

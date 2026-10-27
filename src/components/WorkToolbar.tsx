@@ -2,11 +2,11 @@ import { useRef, useState } from 'react';
 import { useStore } from '../hooks/useStore';
 import { canAskSession, reuseRequestAttempt, targetDisabledReason, visibleWorkSessions, type RequestAttempt } from '../lib/work-helpers';
 import { useWork } from '../lib/work';
-import './WorkPanel.css';
+import ActivityToolbar from './ActivityToolbar';
 
 const FILTERS = [
   { id: 'all', label: 'All' },
-  { id: 'needs-you', label: 'Needs you' },
+  { id: 'needs-you', label: 'Needs attention' },
   { id: 'unread', label: 'Unread' },
 ] as const;
 
@@ -43,38 +43,25 @@ export default function WorkToolbar() {
     catch (cause) { setError((cause as Error).message); }
     finally { setBusy(false); }
   };
-  const toggle = (cardId: string, checked: boolean) => {
-    setSelectedIds((ids) => checked ? [...new Set([...ids, cardId])] : ids.filter((id) => id !== cardId));
-    setError(''); setMessage('');
-  };
-
-  return <div className="work-toolbar" aria-label="Work filters">
-    <div className="work-filter-group" role="group" aria-label="Filter work sessions">
-      {FILTERS.map((filter) => <button key={filter.id} type="button" className={`work-filter${work.filter === filter.id ? ' is-active' : ''}`} aria-pressed={work.filter === filter.id} onClick={() => work.setFilter(filter.id)}>
-        {filter.label}<span>{counts[filter.id]}</span>
-      </button>)}
-    </div>
-    <details className="work-targets">
-      <summary>Choose sessions <span>{selected.length} selected</span></summary>
-      <div className="work-target-list">
-        <div className="work-target-actions"><button type="button" onClick={() => { setSelectedIds((ids) => [...new Set([...ids, ...selectable.map((session) => session.cardId)])]); setMessage(''); }}>Select filtered</button><button type="button" onClick={() => { setSelectedIds([]); checkAttempt.current = null; setMessage(''); }}>Clear</button></div>
-        {shown.map((session) => {
-          const reason = targetDisabledReason(session) || (session.askEnabled === false ? session.askDisabledReason || 'This session is not accepting requests.' : '');
-          const enabled = canAskSession(session);
-          return <label className={`work-target${enabled ? '' : ' is-disabled'}`} key={session.cardId} title={reason || undefined}>
-            <input type="checkbox" checked={selectedIds.includes(session.cardId)} disabled={!enabled} onChange={(event) => toggle(session.cardId, event.target.checked)} />
-            <span><strong>{session.agent}</strong> · {session.workspace} / {session.tab}{reason && <small>{reason}</small>}</span>
-          </label>;
-        })}
-        {!shown.length && <p className="work-target-empty">No sessions match this filter.</p>}
-      </div>
-    </details>
-    <div className="work-toolbar-status">
-      <span className={`work-bridge${work.bridgeOnline ? ' online' : ''}`}><i aria-hidden="true" />{work.bridgeOnline ? 'Herdr connected' : 'Herdr offline'}</span>
-      <button type="button" className="work-check-button" disabled={busy || !selected.length} onClick={() => void check()}>{busy ? 'Queueing…' : `Check updates${selected.length ? ` · ${selected.length}` : ''}`}</button>
-    </div>
-    {work.error && <p className="work-toolbar-error" role="status">{work.error}</p>}
-    {error && <p className="work-toolbar-error" role="alert">{error}</p>}
-    {message && <p className="work-toolbar-message" role="status">{message}</p>}
-  </div>;
+  const byId = new Map(store.cards.map((card) => [card.id, card]));
+  return <ActivityToolbar
+    filters={FILTERS.map((filter) => ({ ...filter, count: counts[filter.id] }))}
+    activeFilter={work.filter}
+    onFilterChange={(id) => work.setFilter(id as typeof work.filter)}
+    items={shown.map((session) => ({
+      id: session.cardId,
+      title: byId.get(session.cardId)?.title || session.title || 'Untitled card',
+      description: `${session.agent} · ${session.workspace} / ${session.tab}`,
+      disabledReason: targetDisabledReason(session) || (session.askEnabled === false ? session.askDisabledReason || 'This connection is not accepting requests.' : undefined),
+    }))}
+    selectedIds={selected.map((session) => session.cardId)}
+    onSelectionChange={(ids) => { setSelectedIds(ids); setError(''); setMessage(''); }}
+    actionLabel={`Check updates${selected.length ? ` · ${selected.length}` : ''}`}
+    actionDisabled={!selected.length}
+    busy={busy}
+    onAction={() => void check()}
+    status={!work.bridgeOnline ? 'Connections offline' : undefined}
+    error={error || work.error}
+    message={message}
+  />;
 }

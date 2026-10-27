@@ -27,7 +27,7 @@ export function WorkCardStatus({ cardId }: { cardId: string }) {
   return <span className={`work-card-state${session.needsYou ? ' needs-you' : ''}`} title={`${session.agent} · ${stateLabel(session.state)}${session.unread ? ` · ${session.unread} unread` : ''}`}>
     <span className="work-card-dot" aria-hidden="true" />
     <strong className="work-card-agent">{session.agent}</strong>
-    <span>{session.needsYou ? 'Needs you' : session.unread ? `${session.unread} unread` : stateLabel(session.state)}</span>
+    <span>{session.needsYou ? 'Needs attention' : session.unread ? `${session.unread} unread` : stateLabel(session.state)}</span>
     {preview && <span className="work-card-preview" title={preview}>{preview}</span>}
   </span>;
 }
@@ -97,14 +97,14 @@ export default function WorkPanel({ card }: { card: Card }) {
   const targetReason = targetDisabledReason(session);
   const askReason = askDisabledReason(session);
 
-  return <section className="work-panel" aria-label="Work session">
+  return <section className="work-panel" aria-label="Card activity">
     <header className="work-panel-head">
-      <div className="work-panel-title"><span className="work-kicker">WORK SESSION</span><h3>{session.title || card.title || 'Untitled work'}</h3></div>
+      <div className="work-panel-title"><h3>Activity</h3></div>
       <div className={`work-connection${session.connected ? ' online' : ''}`}><span aria-hidden="true" />{session.connected ? 'Connected' : 'Disconnected'}</div>
     </header>
     <div className="work-session-meta">
-      <span><strong>{session.agent}</strong> · {session.workspace} / {session.tab}</span>
-      <span>{stateLabel(session.state)} · {session.lastCheckRequestedAt ? `source check requested ${timeLabel(session.lastCheckRequestedAt)}` : 'no source check requested'}</span>
+      <span>Herdr · <strong>{session.agent}</strong> · {session.workspace} / {session.tab}</span>
+      <span>{stateLabel(session.state)} · {session.lastCheckRequestedAt ? `updates requested ${timeLabel(session.lastCheckRequestedAt)}` : 'no updates requested'}</span>
     </div>
     <details className="work-connection-details">
       <summary>Connection details</summary>
@@ -118,11 +118,11 @@ export default function WorkPanel({ card }: { card: Card }) {
     {session.summary && <p className="work-summary" title={session.summary}>{previewText(session.summary, 280)}</p>}
     {session.latestRequest && <p className="work-latest-request" title={session.latestRequest}><strong>Latest request</strong>{previewText(session.latestRequest, 180)}</p>}
     <div className="work-panel-actions">
-      <button type="button" className="work-button work-primary" disabled={busy || !!targetReason} title={targetReason || undefined} onClick={open}>Open in Herdr</button>
+      <button type="button" className="work-button work-primary" disabled={busy || !!targetReason} title={targetReason || 'Open the connected discussion in Herdr'} onClick={open}>Open original</button>
       {session.unread > 0 && latestDisplayedSeq > 0 && <button type="button" className="work-button" disabled={busy} onClick={() => void run(() => work.markSeen(card.id, latestDisplayedSeq), 'Shown replies marked read.')}>Mark read · {session.unread}</button>}
     </div>
-    {session.needsYou && <p className="work-needs-you" role="status">This session is waiting for you.</p>}
-    {commands.length > 0 && <div className="work-queued" aria-label="Work requests">
+    {session.needsYou && <p className="work-needs-you" role="status">This card needs your attention.</p>}
+    {commands.length > 0 && <div className="work-queued" aria-label="Activity requests">
       {commands.map((command) => <div className="work-queued-row" key={command.requestId}>
         <span><strong>{command.kind === 'open' ? 'Open request' : command.purpose === 'check' ? 'Source check' : 'Ask request'}</strong> · {command.status === 'sent' ? command.kind === 'open' ? 'Focused in Herdr' : 'Delivered to original discussion' : command.status}{command.purpose !== 'check' && command.message ? ` · ${command.message}` : ''}{command.error ? ` · ${command.error}` : ''}</span>
         {command.status === 'queued' && <button type="button" disabled={busy} onClick={() => void run(() => work.cancel(command.requestId), 'Request cancelled.')}>Cancel</button>}
@@ -131,16 +131,16 @@ export default function WorkPanel({ card }: { card: Card }) {
     {error && <p className="work-error" role="alert">{error}</p>}
     {notice && <p className="work-notice" role="status">{notice}</p>}
     <form className="work-composer" onSubmit={submit}>
-      <label htmlFor={`work-message-${card.id}`}>Ask {session.agent} about this session</label>
+      <label htmlFor={`work-message-${card.id}`}>Follow up</label>
       <textarea id={`work-message-${card.id}`} maxLength={4000} value={message} onChange={(event) => {
         const next = event.target.value;
         if (askAttempt.current && askAttempt.current.fingerprint !== `${card.id}\n${next.trim()}`) askAttempt.current = null;
         setMessage(next);
-      }} placeholder="What should this session do next?" disabled={busy || !!askReason} />
-      <div className="work-composer-footer"><span>{askReason || 'Sent means delivered to the terminal; wait for a reply.'}</span><button className="work-button work-primary" type="submit" disabled={busy || !message.trim() || !!askReason}>{busy ? 'Sending…' : 'Send request'}</button></div>
+      }} placeholder="Write a follow-up…" disabled={busy || !!askReason} />
+      <div className="work-composer-footer"><span>{askReason || 'Sent means delivered to the original discussion.'}</span><button className="work-button work-primary" type="submit" disabled={busy || !message.trim() || !!askReason}>{busy ? 'Sending…' : 'Send'}</button></div>
     </form>
-    <div className="work-history" aria-label="Work conversation">
-      <div className="work-history-head"><strong>Recent conversation</strong><span>{events.length ? `${events.length} updates` : 'No updates yet'}</span></div>
+    <div className="work-history" aria-label="Conversation">
+      <div className="work-history-head"><strong>Conversation</strong><span>{events.length ? `${events.length} updates` : 'No updates yet'}</span></div>
       {events.map((event) => <article className={`work-event work-event-${event.kind}`} key={event.id} data-seq={event.seq}>
         <div className="work-event-meta"><strong>{event.kind === 'user' ? 'You' : event.kind === 'reply' ? session.agent : event.kind === 'attention' ? 'Needs attention' : 'Update'}</strong><time dateTime={event.at}>{timeLabel(event.at)}</time></div>
         <p>{linkify(event.text)}</p>
