@@ -114,8 +114,14 @@ function SelectionPopup({
   };
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     onPopoverKeyDown(event);
+    if (event.key === 'Tab') {
+      const controls = Array.from(menu.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)') ?? []);
+      const edge = event.shiftKey ? controls[0] : controls[controls.length - 1];
+      if (document.activeElement === edge) onClose();
+      return;
+    }
     if (event.defaultPrevented || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-    if (event.target instanceof HTMLInputElement && ['Home', 'End'].includes(event.key)) return;
+    if (event.target === search.current && ['Home', 'End'].includes(event.key)) return;
     const rows = Array.from(menu.current?.querySelectorAll<HTMLInputElement>('[data-selection-row] input:not(:disabled)') ?? []);
     if (!rows.length) return;
     event.preventDefault();
@@ -125,7 +131,7 @@ function SelectionPopup({
   };
   const onBlur = (event: React.FocusEvent<HTMLDivElement>) => {
     const next = event.relatedTarget as Node | null;
-    if (next && (menu.current?.contains(next) || trigger.current?.contains(next))) return;
+    if (!next || menu.current?.contains(next) || trigger.current?.contains(next)) return;
     onClose();
   };
 
@@ -154,7 +160,7 @@ function SelectionPopup({
     </label>
     <div className="selection-menu-actions">
       <button type="button" onClick={() => onChange([...new Set([...selectedSet, ...available.map((item) => item.id)])])} disabled={!available.length}>Select visible</button>
-      <button type="button" onClick={() => onChange([])} disabled={!selectedSet.size}>Clear</button>
+      <button type="button" onClick={() => { search.current?.focus(); onChange([]); }} disabled={!selectedSet.size}>Clear</button>
     </div>
     <ul className="selection-menu-list">
       {shown.map((item) => <li key={item.id} data-selection-row>
