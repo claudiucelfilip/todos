@@ -514,6 +514,12 @@ function projectWorkSessions(sessions) {
       const after = projectWorkCard(session, before, nextLabels);
       actions.push(...diffCards(before ? [before] : [], [after], serverTs(before?.updatedAt), 'server'));
     }
+    for (const { mergedCardId } of workStore.mergedCards()) {
+      const before = kb.state.cards[mergedCardId];
+      if (!before || before.archivedAt || kb.state.meta?.[mergedCardId]?.deleted) continue;
+      const archivedAt = serverTs(before.updatedAt);
+      actions.push(...diffCards([before], [{ ...before, archivedAt, updatedAt: archivedAt }], archivedAt, 'server'));
+    }
     if (actions.length) pushServer(actions);
   });
 }

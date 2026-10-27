@@ -137,6 +137,120 @@ try {
 	assert.notEqual(replacementNative.sessions[0].cardId, fallbackCard, 'different native session ids remain separate');
 	assert.equal(identityWork.overview().sessions.length, 3);
 
+	const resumeFile = path.join(dir, 'resume-reconciliation.json');
+	const resumeStore = () => createWorkStore({ file: resumeFile, now: () => now });
+	const resumeSync = (target, serverSession, sessions, bridgeId = 'resume-bridge') => target.sync({
+		bridgeId, machine: 'desk', serverSession, completeInventory: true, sessions,
+	});
+	let resume = resumeStore();
+	const originalSource = 'fallback:original';
+	const originalIdentity = { paneId: 'pane-before', terminalId: 'terminal-before', processId: 'pid-before', agent: 'codex' };
+	const originalEvents = Array.from({ length: 23 }, (_, index) => event(
+		`old-event-${index + 1}`, index === 22 ? 'reply' : index % 2 ? 'reply' : 'user',
+		index === 22 ? 'Shared historical answer.' : `Historical message ${index + 1}.`,
+		new Date(Date.parse('2026-10-26T08:00:00.000Z') + index * 1000).toISOString(),
+	));
+	const originalFirst = session(originalSource, originalEvents, { identity: originalIdentity, state: 'working' });
+	const initialOriginal = resumeSync(resume, 'server-before', [originalFirst]).sessions[0];
+	assert.equal(initialOriginal.unread, 0);
+	resume.markSeen({ id: initialOriginal.cardId, through: initialOriginal.latestSeq });
+	const originalReply = event('old-event-24', 'reply', 'Original unread reply.', '2026-10-26T08:01:00.000Z');
+	const originalWithReply = [...originalEvents, originalReply];
+	resumeSync(resume, 'server-before', [session(originalSource, originalWithReply, { identity: originalIdentity, state: 'working' })]);
+	assert.equal(resume.overview().sessions[0].unread, 1);
+	const queuedOld = resume.ask({ id: initialOriginal.cardId, requestId: 'resume-queued-old', message: 'Old target ask.' });
+	const claimedOld = resume.open({ id: initialOriginal.cardId, requestId: 'resume-claimed-old' });
+	assert.equal(queuedOld.status, 'queued');
+	assert.equal(claimedOld.status, 'queued');
+	assert.equal(resume.claim({ requestId: 'resume-claimed-old', bridgeId: 'resume-bridge' }).command.status, 'claimed');
+	const duplicateSource = 'native:session-1';
+	const nativeIdentity = { paneId: 'pane-after', terminalId: 'terminal-after', processId: 'pid-after', sessionId: 'native-session-1', agent: 'codex' };
+	const sharedAt = originalEvents[22].at;
+	const duplicateShared = event('new-event-23', 'reply', 'Shared historical answer.', sharedAt);
+	const duplicateDetail = event('native-detail', 'reply', 'Native duplicate detail.', '2026-10-26T08:01:10.000Z');
+	const duplicateOnlyEvent = event('native-new-reply', 'reply', 'New native result.', '2026-10-26T08:01:20.000Z');
+	resumeSync(resume, 'server-before', [
+		session(originalSource, originalWithReply, { identity: originalIdentity, state: 'working' }),
+		session(duplicateSource, [duplicateShared, duplicateDetail], { identity: nativeIdentity, state: 'working' }),
+	]);
+	const duplicateCardId = resume.overview().sessions.find(item => item.sourceId === duplicateSource).cardId;
+	assert.notEqual(duplicateCardId, initialOriginal.cardId, 'the fixture represents a previously created duplicate');
+	assert.equal(resume.ask({ id: duplicateCardId, requestId: 'resume-duplicate-queued', message: 'Duplicate card ask.' }).status, 'queued');
+	assert.equal(resume.open({ id: duplicateCardId, requestId: 'resume-duplicate-claimed' }).status, 'queued');
+	resume.claim({ requestId: 'resume-duplicate-claimed', bridgeId: 'resume-bridge' });
+	resumeSync(resume, 'server-before', [
+		session(originalSource, originalWithReply, { identity: originalIdentity, state: 'working' }),
+		session(duplicateSource, [duplicateShared, duplicateDetail, duplicateOnlyEvent], { identity: nativeIdentity, state: 'working' }),
+	]);
+	assert.equal(resume.overview().sessions.find(item => item.cardId === duplicateCardId).unread, 1);
+	const reconnectedEvents = [
+		...originalEvents.map((old) => event(`rekeyed-${old.id}`, old.kind, old.text, old.at, old.links)),
+		event('rekeyed-original-unread', originalReply.kind, originalReply.text, originalReply.at),
+		duplicateShared,
+		duplicateDetail,
+		duplicateOnlyEvent,
+	];
+	const resumeResult = resumeSync(resume, 'server-after-restart', [
+		session(originalSource, originalWithReply, { identity: originalIdentity, connected: false, state: 'offline', askEnabled: false }),
+		session(duplicateSource, reconnectedEvents, { identity: { ...nativeIdentity, paneId: 'pane-replaced' }, state: 'idle', reconnectFromSourceId: originalSource }),
+	]);
+	assert.equal(resumeResult.sessions[0].cardId, initialOriginal.cardId, 'offline fallback inventory resolves to the canonical card');
+	assert.equal(resumeResult.sessions[1].cardId, initialOriginal.cardId, 'explicit reconnect retains the original card id');
+	assert.equal(resumeResult.eventsAdded.length, 0, 'source-derived event ids alias the original history without adding replay events');
+	const canonicalConversation = resume.conversation(initialOriginal.cardId);
+	const duplicateConversation = resume.conversation(duplicateCardId);
+	assert.equal(duplicateConversation.session.cardId, initialOriginal.cardId, 'duplicate card ids resolve to the canonical conversation');
+	assert.equal(canonicalConversation.events.length, 26, 'all unique original and duplicate events remain available');
+	assert.equal(canonicalConversation.events.filter(item => item.text === 'Shared historical answer.').length, 1, 'content-identical rekeyed events appear once');
+	assert.equal(canonicalConversation.session.unread, 2, 'original and duplicate new replies remain unread without double counting replay');
+	assert.equal(canonicalConversation.session.connected, true, 'same-cycle stale fallback inventory cannot mark the active native session offline');
+	assert.equal(canonicalConversation.session.identity.sessionId, 'native-session-1');
+	assert.equal(canonicalConversation.session.latestRequest, 'Historical message 21.', 'the original latest user request survives history reconciliation');
+	assert.deepEqual(resume.mergedCards(), [{ mergedCardId: duplicateCardId, canonicalCardId: initialOriginal.cardId }]);
+	assert.equal(canonicalConversation.commands.find(command => command.requestId === 'resume-queued-old').status, 'failed');
+	assert.equal(canonicalConversation.commands.find(command => command.requestId === 'resume-claimed-old').status, 'unknown');
+	assert.equal(canonicalConversation.commands.find(command => command.requestId === 'resume-duplicate-queued').status, 'failed');
+	assert.equal(canonicalConversation.commands.find(command => command.requestId === 'resume-duplicate-claimed').status, 'unknown');
+	assert.equal(resume.commands('resume-bridge').commands.some(command => command.requestId === 'resume-queued-old'), false, 'old queued commands never reappear after reconnect');
+	resume = resumeStore();
+	const replayAfterRestart = resumeSync(resume, 'server-after-restart', [session(duplicateSource, reconnectedEvents, { identity: { ...nativeIdentity, paneId: 'pane-replaced' }, state: 'idle', reconnectFromSourceId: originalSource })]);
+	assert.equal(replayAfterRestart.eventsAdded.length, 0, 'event aliases survive a store restart without reimporting the tail');
+	assert.equal(replayAfterRestart.sessions[0].unread, 2);
+	const newServerSessionResume = resumeSync(resume, 'server-new-again', [session('native:session-1:next', [], { identity: { ...nativeIdentity, paneId: 'pane-third' }, state: 'idle' })]);
+	assert.equal(newServerSessionResume.sessions[0].cardId, initialOriginal.cardId, 'exact native identity resumes the same canonical card across server sessions and panes');
+	expectWorkError(() => resumeSync(resume, 'server-new-again', [session('bad-agent-source', [], { identity: nativeIdentity, agent: 'pi', reconnectFromSourceId: originalSource })]), 409, 'reconnect_conflict');
+	expectWorkError(() => resumeSync(resume, 'server-new-again', [session('bad-session-source', [], { identity: { ...nativeIdentity, sessionId: 'different-native-session' }, reconnectFromSourceId: originalSource })]), 409, 'reconnect_conflict');
+	expectWorkError(() => resumeSync(resume, 'server-new-again', [session('cross-bridge-source', [], { identity: nativeIdentity, reconnectFromSourceId: originalSource })], 'other-bridge'), 409, 'source_owned');
+	assert.equal(resume.overview().sessions.length, 1, 'rejected or superseded sessions do not create extra cards');
+	const ambiguousDisk = JSON.parse(fs.readFileSync(resumeFile, 'utf8'));
+	const ambiguousId = 'ambiguous-native-card';
+	const ambiguousCard = JSON.parse(JSON.stringify(ambiguousDisk.cards[initialOriginal.cardId]));
+	ambiguousCard.cardId = ambiguousId;
+	ambiguousCard.sourceId = 'legacy-native-duplicate';
+	ambiguousDisk.cards[ambiguousId] = ambiguousCard;
+	ambiguousDisk.sourceOwners['legacy-native-duplicate'] = { bridgeId: 'resume-bridge', cardId: ambiguousId };
+	fs.writeFileSync(resumeFile, JSON.stringify(ambiguousDisk));
+	resume = resumeStore();
+	expectWorkError(() => resumeSync(resume, 'server-new-again', [session('ambiguous-unlinked', [], { identity: { ...nativeIdentity, paneId: 'pane-ambiguous' } })]), 409, 'native_identity_ambiguous');
+	const explicitlyResolved = resumeSync(resume, 'server-new-again', [session('ambiguous-resolved', [], { identity: { ...nativeIdentity, paneId: 'pane-ambiguous' }, reconnectFromSourceId: originalSource })]);
+	assert.equal(explicitlyResolved.sessions[0].cardId, initialOriginal.cardId, 'an explicit prior-source link selects the canonical card among exact-identity duplicates');
+	assert.equal(resume.overview().sessions.length, 1);
+	assert.ok(resume.mergedCards().some(item => item.mergedCardId === ambiguousId && item.canonicalCardId === initialOriginal.cardId));
+	const conflictDisk = JSON.parse(fs.readFileSync(resumeFile, 'utf8'));
+	const conflictId = 'conflicting-native-card';
+	const conflictCard = JSON.parse(JSON.stringify(conflictDisk.cards[initialOriginal.cardId]));
+	conflictCard.cardId = conflictId;
+	conflictCard.sourceId = 'legacy-conflicting-duplicate';
+	conflictCard.events = [];
+	conflictCard.eventFingerprints = { 'old-event-1': createHash('sha256').update(JSON.stringify({ kind: 'user', needsYou: false, text: 'Changed historical content.', at: originalEvents[0].at, links: [] })).digest('hex') };
+	conflictCard.eventAliases = {};
+	conflictDisk.cards[conflictId] = conflictCard;
+	conflictDisk.sourceOwners['legacy-conflicting-duplicate'] = { bridgeId: 'resume-bridge', cardId: conflictId };
+	fs.writeFileSync(resumeFile, JSON.stringify(conflictDisk));
+	resume = resumeStore();
+	expectWorkError(() => resumeSync(resume, 'server-new-again', [session('conflict-attempt', [], { identity: nativeIdentity, reconnectFromSourceId: originalSource })]), 409, 'event_conflict');
+	assert.equal(resume.overview().sessions.length, 2, 'a conflicting history merge rolls back without deleting either card');
+
 	const asked = work.ask({ id: first.cardId, requestId: 'ask-1', message: 'Give me a status.' });
 	assert.deepEqual(asked, { requestId: 'ask-1', status: 'queued' });
 	work = store();

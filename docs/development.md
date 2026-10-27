@@ -485,7 +485,7 @@ The bridge discovers sessions in the active Herdr session and adds workspace and
 labels automatically. Codex hooks register sessions at start and after a turn; an
 already-running Codex process may need a new trusted session before it loads the hooks.
 An existing `codex resume <session-id>` process can also be matched through its exact
-process arguments and verified local transcript, without waiting for a new hook.
+process arguments, without waiting for a new hook; reading history still requires a verified local transcript.
 Pi registers at session start and after each turn. Claude needs no hook. The bridge
 reads recent user messages and final assistant replies from Claude, Codex, and Pi
 transcripts; tool output and reasoning are not shown, and it does not import full
@@ -496,14 +496,19 @@ not make follow-up available until the session reconnects.
 For a pre-hook card without a recorded session ID, first verify its source ID and
 the matching local transcript, then link them with
 `node scripts/herdr-bridge.mjs --link-history <source-id> <session-id>`.
+When that exact discussion resumes in a different pane, its original card reconnects
+with its history and read state intact. A verified linked duplicate is archived with
+its card edits preserved; its conversation is consolidated into the original card.
+Matches never use titles or working directories. Foreground resume arguments take
+precedence over stale Herdr metadata, and old pending requests are not replayed.
 
 Working sessions are placed in **In progress**; other new sessions start in
 **Following**. Move cards manually among **To do**, **In progress**, **Following**,
-and **Done**; those stage choices survive bridge refreshes. **Needs you** and
+and **Done**; those stage choices survive bridge refreshes. **Needs attention** and
 **Unread** filter both the board and Notes without changing stages. **Check
 updates** queues a catch-up request only for sessions you select. The bridge may take
 a moment to deliver it; a delivered request does not prove that the agent checked
-project sources. Confirm the agent's reply in the conversation. **Open in Herdr** queues
+project sources. Confirm the agent's reply in the conversation. **Open original** queues
 a focus request for the exact session and does not claim that the agent has replied.
 
 The activity controls use shared `ActivityToolbar` and `SelectionMenu` components.

@@ -231,11 +231,11 @@ async function codexResumeHookForPane(pane, processId) {
 	const sessionId = codexResumeId(response?.result?.process_info?.foreground_processes, processId);
 	if (!sessionId) return null;
 	const transcriptPath = await exactTranscriptSearch('codex', sessionId);
-	return transcriptPath ? { sessionId, transcriptPath, inferredFromResume: true } : null;
+	return { sessionId, ...(transcriptPath ? { transcriptPath } : {}), inferredFromResume: true };
 }
 
 export function sourceIdFor(bridgeId, serverSession, pane, hook) {
-	const sessionId = pane.agent_session?.value || hook?.sessionId;
+	const sessionId = hook?.inferredFromResume ? hook.sessionId : pane.agent_session?.value || hook?.sessionId;
 	const stable = sessionId || pane.terminal_id;
 	const scopedId = createHash('sha256').update(`${serverSession}\0${pane.agent}\0${stable}`).digest('hex');
 	return `${bridgeId}:${scopedId}`.slice(0, 200);
@@ -334,7 +334,7 @@ async function transcriptHasIdentity(agent, filename, sessionId) {
 }
 
 async function transcriptFor(pane, hook) {
-	const sessionId = pane.agent_session?.value || hook?.sessionId;
+	const sessionId = hook?.inferredFromResume ? hook.sessionId : pane.agent_session?.value || hook?.sessionId;
 	if (pane.agent === 'claude') return sessionId ? findClaudeTranscript(sessionId) : null;
 	if (hook?.sessionId && hook?.transcriptPath && hook.sessionId === sessionId) {
 		const allowedRoot = pane.agent === 'codex'
@@ -382,10 +382,11 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 		.sort((a, b) => a.pane_id < b.pane_id ? -1 : a.pane_id > b.pane_id ? 1 : 0);
 	for (const pane of panes) {
 		const processId = await getProcessIdentity(pane);
-		const hook = await hookForPane(state, pane, processId) || (!pane.agent_session?.value ? await resolveResumeHook(pane, processId) : null);
+		const resumeHook = pane.agent === 'codex' ? await resolveResumeHook(pane, processId) : null;
+		const hook = resumeHook || await hookForPane(state, pane, processId);
 		const sourceId = sourceIdFor(state.bridgeId, context.serverSession, pane, hook);
 		if (!panesBySource.has(sourceId)) panesBySource.set(sourceId, []);
-		panesBySource.get(sourceId).push({ pane, processId, hook, sessionId: pane.agent_session?.value || hook?.sessionId });
+		panesBySource.get(sourceId).push({ pane, processId, hook, sessionId: hook?.inferredFromResume ? hook.sessionId : pane.agent_session?.value || hook?.sessionId });
 	}
 	for (const [sourceId, members] of panesBySource) {
 		const prior = state.transcripts[sourceId] || {};
@@ -441,11 +442,13 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 				eventIds,
 			};
 		}
-		const { pane, processId, sessionId } = members.find((member) => member.pane.agent_status !== 'offline') || members[0];
+		const { pane, processId, sessionId } = [...members].sort((a, b) => panePriority(b.pane) - panePriority(a.pane))[0];
 		const workspace = workspaceById.get(pane.workspace_id);
 		const tab = tabById.get(pane.tab_id);
+		const reconnectFromSourceId = linkedHistorySource(state, pane.agent, sessionId);
 		inventory.push({
 			sourceId,
+			...(reconnectFromSourceId ? { reconnectFromSourceId } : {}),
 			identity: {
 				terminalId: pane.terminal_id,
 				...(sessionId ? { sessionId } : {}),
@@ -470,6 +473,20 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 	}
 	if (!dryRun) state.bootstrapComplete = true;
 	return inventory;
+}
+
+function panePriority(pane) {
+	return (pane.interactive_ready === true ? 8 : 0) +
+		(pane.agent_status === 'working' ? 4 : pane.agent_status === 'idle' || pane.agent_status === 'done' ? 2 : 0) +
+		(pane.agent_status === 'offline' ? 0 : 1);
+}
+
+function linkedHistorySource(state, _agent, sessionId) {
+	if (!sessionId) return null;
+	const matches = Object.entries(state.historyLinks || {})
+		.filter(([, linkedSessionId]) => linkedSessionId === sessionId)
+		.map(([sourceId]) => sourceId);
+	return matches.length === 1 ? matches[0] : null;
 }
 
 async function collectRecentHistory(agent, file, sourceId, settled = true) {
@@ -597,7 +614,7 @@ export function sameIdentity(expected, actual, kind = 'ask') {
 	return Boolean(actual.sessionId || actual.processId);
 }
 
-async function currentSessionFor(sourceId, state, context, expectedIdentity, getProcessIdentity = processIdentity) {
+export async function currentSessionFor(sourceId, state, context, expectedIdentity, getProcessIdentity = processIdentity, resolveResumeHook = codexResumeHookForPane) {
 	const pane = context.snapshot.panes.find((item) =>
 		item.pane_id === expectedIdentity?.paneId &&
 		item.terminal_id === expectedIdentity?.terminalId &&
@@ -605,8 +622,9 @@ async function currentSessionFor(sourceId, state, context, expectedIdentity, get
 	);
 	if (!pane) return null;
 	const processId = await getProcessIdentity(pane);
-	const hook = await hookForPane(state, pane, processId);
-	const sessionId = pane.agent_session?.value || hook?.sessionId;
+	const resumeHook = pane.agent === 'codex' ? await resolveResumeHook(pane, processId) : null;
+	const hook = resumeHook || await hookForPane(state, pane, processId);
+	const sessionId = hook?.inferredFromResume ? hook.sessionId : pane.agent_session?.value || hook?.sessionId;
 	if (sourceIdFor(state.bridgeId, context.serverSession, pane, hook) !== sourceId) return null;
 	return {
 		sourceId,
@@ -870,6 +888,7 @@ export async function runOnce({
 	notificationCommand = herdr,
 	getProcessIdentity = processIdentity,
 	resolveTranscript = transcriptFor,
+	resolveResumeHook = codexResumeHookForPane,
 	base: suppliedBase,
 	token: suppliedToken,
 } = {}) {
@@ -890,14 +909,15 @@ export async function runOnce({
 	}
 	const wasBootstrapped = state.bootstrapComplete;
 	const existingTranscriptSources = new Set(Object.keys(state.transcripts));
-	const inventory = await buildInventory({ state, context, dryRun, getProcessIdentity, resolveTranscript });
+	const inventory = await buildInventory({ state, context, dryRun, getProcessIdentity, resolveTranscript, resolveResumeHook });
 	if (dryRun) {
 		return { bridgeId: state.bridgeId, machine: state.machine, serverSession: context.serverSession, sessions: inventory.length, transcripts: inventory.filter((session) => session.transcriptAvailable).length, events: inventory.reduce((count, session) => count + session.events.length, 0) };
 	}
 	const token = suppliedToken || await requireToken();
 	const base = suppliedBase || baseUrl();
 	const history = await request(`/kanban/work/bridge/history-targets?bridgeId=${encodeURIComponent(state.bridgeId)}`, { token, base });
-	inventory.push(...await recoverOfflineHistory(history.sessions || [], { state, activeSources: new Set(inventory.map((session) => session.sourceId)) }));
+	const activeSources = new Set(inventory.flatMap((session) => [session.sourceId, session.reconnectFromSourceId].filter(Boolean)));
+	inventory.push(...await recoverOfflineHistory(history.sessions || [], { state, activeSources }));
 	const syncResult = await syncInventory(inventory, { state, context, base, token, request });
 	await persistStateChanges(state);
 	if (wasBootstrapped && process.env.HERDR_WORK_NOTIFY === '1') {
@@ -917,7 +937,7 @@ export async function runOnce({
 	}
 	await reconcileInterruptedCommands({ state, base, token });
 	const resolveSession = (sourceId, currentState, currentContext, expectedIdentity) =>
-		currentSessionFor(sourceId, currentState, currentContext, expectedIdentity, getProcessIdentity);
+		currentSessionFor(sourceId, currentState, currentContext, expectedIdentity, getProcessIdentity, resolveResumeHook);
 	await pollCommands({ state, context, base, token, request, resolveSession, refreshContext: () => getContext(state.machine), herdrCommand });
 	await persistStateChanges(state);
 	return { bridgeId: state.bridgeId, sessions: inventory.length };

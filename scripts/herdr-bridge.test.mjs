@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
 	buildInventory,
 	codexResumeId,
+	currentSessionFor,
 	findAgentProcess,
 	handleCommand,
 	pollCommands,
@@ -405,7 +406,7 @@ test('Codex resume argv identifies only the exact foreground session', async t =
 	const file = path.join(dir, 'resume.jsonl');
 	await writeFile(file, [codexRecord(1, 'prompt', 'user', 'Track this live session.'),
 		...Array.from({ length: 2500 }, (_, index) => JSON.stringify({ type: 'event_msg', ordinal: index + 2, payload: { text: 'unrelated output'.repeat(5) } }))].join('\n') + '\n');
-	const pane = { pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-1', agent: 'codex', agent_status: 'idle', terminal_title_stripped: 'Project' };
+	const pane = { pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-1', agent: 'codex', agent_status: 'idle', agent_session: { kind: 'id', value: 'stale-native-session' }, terminal_title_stripped: 'Project' };
 	const inventory = await buildInventory({
 		state: { bridgeId: 'bridge', transcripts: {}, hookSessions: {}, journal: {}, bootstrapComplete: false },
 		context: { serverSession: 'herdr', snapshot: { workspaces: [{ workspace_id: 'w1', label: 'Local' }], tabs: [{ tab_id: 'w1:t1', label: 'Work' }], panes: [pane], agents: [], layouts: [] } },
@@ -416,6 +417,46 @@ test('Codex resume argv identifies only the exact foreground session', async t =
 	assert.equal(inventory[0].identity.sessionId, 'session-123');
 	assert.equal(inventory[0].transcriptAvailable, true);
 	assert.equal(inventory[0].events[0].text, 'Track this live session.');
+});
+
+test('verified Codex resume argv overrides stale native session metadata and links exact offline history', async () => {
+	const priorSource = 'bridge:original-fallback-source';
+	const wantedSession = '01a17779-dfb4-7990-aa0e-3f4a50167249';
+	const staleSession = '01a17760-9ef8-7c13-b86d-abafd590c829';
+	const panes = [
+		{ pane_id: 'w2:p3T', workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-stale', agent: 'codex', agent_status: 'idle', agent_session: { kind: 'id', value: wantedSession }, terminal_title_stripped: 'Draft weekly updates' },
+		{ pane_id: 'wT:p1M', workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-current', agent: 'codex', agent_status: 'working', interactive_ready: true, agent_session: { kind: 'id', value: wantedSession }, terminal_title_stripped: 'Brainstorm' },
+	];
+	const state = { bridgeId: 'bridge', transcripts: {}, hookSessions: {}, historyLinks: { [priorSource]: wantedSession }, journal: {}, notificationEventIds: [] };
+	const context = { serverSession: 'server', snapshot: {
+		workspaces: [{ workspace_id: 'w1', label: 'Local' }], tabs: [{ tab_id: 'w1:t1', label: 'Todos' }], panes, agents: [], layouts: [],
+	} };
+	const sessionByPid = new Map([[28095, staleSession], [20888, wantedSession]]);
+	const inventory = await buildInventory({
+		state, context,
+		getProcessIdentity: async (pane) => pane.pane_id === 'w2:p3T' ? 28095 : 20888,
+		resolveResumeHook: async (_pane, pid) => ({ sessionId: sessionByPid.get(pid), inferredFromResume: true }),
+		resolveTranscript: async () => null,
+	});
+	const linked = inventory.find((session) => session.identity.sessionId === wantedSession);
+	assert.equal(inventory.length, 2, 'different verified Codex resume IDs remain separate despite stale native metadata');
+	assert.equal(linked.identity.paneId, 'wT:p1M');
+	assert.equal(linked.state, 'working');
+	assert.equal(linked.reconnectFromSourceId, priorSource);
+	assert.deepEqual(await recoverOfflineHistory([{ sourceId: priorSource, identity: { sessionId: wantedSession, agent: 'codex' }, agent: 'codex' }], {
+		state, activeSources: new Set([linked.sourceId, linked.reconnectFromSourceId]),
+		findTranscript: async () => { throw new Error('active linked history must not be recovered as a separate offline card'); },
+	}), []);
+	const expected = linked.identity;
+	const current = await currentSessionFor(linked.sourceId, state, context, expected,
+		async (_pane) => 20888,
+		async (_pane, pid) => ({ sessionId: sessionByPid.get(pid), inferredFromResume: true }));
+	assert.equal(current.identity.sessionId, wantedSession);
+	const staleTarget = await currentSessionFor(linked.sourceId, state, context, {
+		terminalId: 'term-stale', paneId: 'w2:p3T', agent: 'codex', sessionId: wantedSession, processId: '28095',
+	}, async () => 28095,
+	async (_pane, pid) => ({ sessionId: sessionByPid.get(pid), inferredFromResume: true }));
+	assert.equal(staleTarget, null, 'a pane whose CLI proves another session cannot receive a command for the linked session');
 });
 
 test('unsupported recognized agents remain visible without transcript parsing and unsafe asks are disabled', async () => {

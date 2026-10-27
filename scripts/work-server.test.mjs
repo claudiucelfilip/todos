@@ -40,7 +40,8 @@ test('Work API owns a private room and preserves routing, read-through and norma
   const seededAccounts = JSON.parse(fs.readFileSync(path.join(dir, "accounts.json"), "utf8"));
   seededAccounts.emailRequests = {};
   fs.writeFileSync(path.join(dir, "accounts.json"), JSON.stringify(seededAccounts));
-  const server = await startServer('server.js', { env: { DATA_DIR: dir, TODOS_USER: 'owner', TODOS_PASS: 'fixture-password', WORK_OWNER: 'member@example.test', API_TOKEN: 'fixture-api', WORK_ENABLED: '1', TODOS_SMTP_HOST: '127.0.0.1', TODOS_SMTP_PORT: String(smtp.server.address().port), TODOS_MAIL_FROM: 'Todos <todos@example.test>' } });
+  const serverEnv = { DATA_DIR: dir, TODOS_USER: 'owner', TODOS_PASS: 'fixture-password', WORK_OWNER: 'member@example.test', API_TOKEN: 'fixture-api', WORK_ENABLED: '1', TODOS_SMTP_HOST: '127.0.0.1', TODOS_SMTP_PORT: String(smtp.server.address().port), TODOS_MAIL_FROM: 'Todos <todos@example.test>' };
+  let server = await startServer('server.js', { env: serverEnv });
   t.after(async () => { await stopServer(server.child); await new Promise(resolve => smtp.close(resolve)); fs.rmSync(dir, { recursive: true, force: true }); });
   const login = async (username, password) => {
     const res = await fetch(server.base + '/kanban/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) });
@@ -159,4 +160,52 @@ test('Work API owns a private room and preserves routing, read-through and norma
   assert.equal(recovered.events.at(-1).text, 'Original discussion context.');
   assert.equal(recovered.session.unread, 1);
   assert.equal(recovered.session.connected, false);
+
+  const syncMany = sessions => sync({ ...syncBody, sessions });
+  const duplicateSource = 'local:native-duplicate';
+  const duplicateReply = { id: 'native-result', kind: 'reply', text: 'A new native result.', at: '2026-10-26T08:01:00Z' };
+  const duplicateSession = {
+    ...session, sourceId: duplicateSource, title: 'Duplicate discussion', state: 'idle', connected: true,
+    askEnabled: true, identity: { paneId: 'w1:p2', terminalId: 'term-2', processId: 'pid-2', sessionId: 'discussion-1', agent: 'codex' },
+    events: [{ id: 'native-replay', kind: 'user', text: 'Original discussion context.', at: '2026-10-26T08:00:00Z' }],
+  };
+  assert.equal((await syncMany([duplicateSession])).status, 200);
+  const duplicateWork = (await call('/kanban/work', { cookie: memberCookie })).data;
+  const duplicateId = duplicateWork.sessions.find(item => item.sourceId === duplicateSource).cardId;
+  assert.notEqual(duplicateId, id);
+  let duplicateCard = (await board()).data.cards.find(item => item.id === duplicateId);
+  const editedDuplicate = { ...duplicateCard, title: 'Keep this duplicate title', titleBy: 'user', notes: 'Keep this duplicate note.', items: [{ id: 'kept-item', text: 'Keep this checklist item.', done: true }] };
+  const duplicateActions = diffCards([duplicateCard], [editedDuplicate], new Date().toISOString(), 'fixture-duplicate');
+  assert.equal((await call('/kanban/push', { headers: workHeaders, cookie: memberCookie, body: { deviceId: 'fixture-duplicate', actions: duplicateActions } })).status, 200);
+  assert.equal((await board()).data.cards.find(item => item.id === duplicateId).title, 'Keep this duplicate title', 'user edits land before duplicate reconciliation');
+  duplicateSession.events = [...duplicateSession.events, duplicateReply];
+  assert.equal((await syncMany([duplicateSession])).status, 200);
+  const fallbackOffline = { ...session, connected: false, state: 'offline', askEnabled: false };
+  const resumedSession = { ...duplicateSession, reconnectFromSourceId: session.sourceId, title: 'Current discussion', paneId: undefined };
+  assert.equal((await syncMany([fallbackOffline, resumedSession])).status, 200);
+  const resumedWork = (await call('/kanban/work', { cookie: memberCookie })).data;
+  assert.equal(resumedWork.sessions.length, 1, 'reconnect reconciliation leaves one canonical Work session');
+  assert.equal(resumedWork.sessions[0].cardId, id);
+  const mergedConversation = (await call('/kanban/work/conversation?id=' + duplicateId, { cookie: memberCookie })).data;
+  assert.equal(mergedConversation.session.cardId, id, 'old duplicate card ids resolve to the canonical session');
+  assert.equal(mergedConversation.events.filter(item => item.text === 'Original discussion context.').length, 1);
+  const mergedBoard = (await board()).data.cards;
+  const canonicalBoardCard = mergedBoard.find(item => item.id === id);
+  const archivedDuplicate = mergedBoard.find(item => item.id === duplicateId);
+  assert.equal(canonicalBoardCard.title, 'My rendering work');
+  assert.equal(canonicalBoardCard.notes, 'My decision remains here.');
+  assert.equal(canonicalBoardCard.status, 'done');
+  assert.ok(archivedDuplicate.archivedAt, 'duplicate board card is archived instead of deleted');
+  assert.equal(archivedDuplicate.title, 'Keep this duplicate title');
+  assert.equal(archivedDuplicate.notes, 'Keep this duplicate note.');
+  assert.deepEqual(archivedDuplicate.items, [{ id: 'kept-item', text: 'Keep this checklist item.', done: true }]);
+  const resurrectedDuplicate = { ...archivedDuplicate, archivedAt: null, updatedAt: new Date(Date.now() + 1000).toISOString() };
+  const unarchiveActions = diffCards([archivedDuplicate], [resurrectedDuplicate], resurrectedDuplicate.updatedAt, 'fixture-unarchive');
+  assert.equal((await call('/kanban/push', { headers: workHeaders, cookie: memberCookie, body: { deviceId: 'fixture-unarchive', actions: unarchiveActions } })).status, 200);
+  await stopServer(server.child);
+  server = await startServer('server.js', { env: serverEnv, port: server.port });
+  const healedCards = (await board()).data.cards;
+  const healedDuplicate = healedCards.find(item => item.id === duplicateId);
+  assert.ok(healedDuplicate.archivedAt, 'startup projection repairs a duplicate that was unarchived after sidecar merge');
+  assert.equal(healedDuplicate.notes, 'Keep this duplicate note.');
 });

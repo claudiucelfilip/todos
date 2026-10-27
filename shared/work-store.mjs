@@ -97,6 +97,13 @@ function eventFingerprint(event, includeNeedsYou = true) {
 	const fields = { kind: event.kind, ...(includeNeedsYou ? { needsYou: event.needsYou } : {}), text: event.text, at: event.at, links: event.links };
 	return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
+function fingerprintMatchesEvent(fingerprint, event) {
+	return fingerprint === eventFingerprint(event) || fingerprint === eventFingerprint(event, false);
+}
+function updateAttention(card, event, seq) {
+	if (event.needsYou || event.kind === 'attention') card.latestAttentionSeq = Math.max(card.latestAttentionSeq, seq);
+	else if (event.kind === 'reply' && seq >= card.latestAttentionSeq) card.attentionResolvedSeq = Math.max(card.attentionResolvedSeq ?? 0, seq);
+}
 
 function normalizeLinks(input) {
 	if (input === undefined) return [];
@@ -132,6 +139,7 @@ function normalizeSession(input) {
 	const state = enumValue(raw.state, ['working', 'idle', 'blocked', 'offline', 'unknown'], 'session.state');
 	return {
 		sourceId: string(raw.sourceId, 'session.sourceId', MAX_ID),
+		reconnectFromSourceId: optionalString(raw.reconnectFromSourceId, 'session.reconnectFromSourceId', MAX_ID),
 		identity: normalizeIdentity(raw.identity),
 		workspaceId: optionalString(raw.workspaceId, 'session.workspaceId', 200),
 		workspace: string(raw.workspace, 'session.workspace', 500),
@@ -198,13 +206,18 @@ function normalizeLoaded(data) {
 	if (!data || data.version !== VERSION || !data.cards || !data.sourceOwners || !data.connections || !data.commands || !Number.isSafeInteger(data.nextSeq)) {
 		throw new Error('Unsupported or corrupt Work store file');
 	}
+	data.mergedCards ||= {};
+	for (const card of Object.values(data.cards)) {
+		card.latestReplySeq ??= card.summary ? card.latestSeq : 0;
+		card.eventAliases ||= {};
+	}
 	return data;
 }
 
 export function createWorkStore({ file, now = () => new Date() } = {}) {
 	if (typeof file !== 'string' || !file) throw new TypeError('file is required');
 	const clock = () => nowIso(now);
-	let data = { version: VERSION, updatedAt: clock(), nextSeq: 1, cards: {}, sourceOwners: {}, connections: {}, commands: {} };
+	let data = { version: VERSION, updatedAt: clock(), nextSeq: 1, cards: {}, sourceOwners: {}, connections: {}, commands: {}, mergedCards: {} };
 	if (fs.existsSync(file)) {
 		try { data = normalizeLoaded(JSON.parse(fs.readFileSync(file, 'utf8'))); }
 		catch (error) { throw new Error(`Unable to load Work store: ${error.message}`, { cause: error }); }
@@ -235,10 +248,127 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 		}
 	}
 
+	function canonicalCardId(id) {
+		const seen = new Set();
+		let current = id;
+		while (own(data.mergedCards, current)) {
+			if (seen.has(current)) fail(503, 'store_corrupt', 'Work card alias cycle detected');
+			seen.add(current);
+			current = data.mergedCards[current];
+		}
+		return current;
+	}
+
+	function cardById(id) {
+		const canonical = canonicalCardId(id);
+		return own(data.cards, canonical) ? data.cards[canonical] : null;
+	}
+
+	function mergeCardHistory(target, duplicate) {
+		const oldLatestUserSeq = target.latestUserSeq;
+		const oldLatestReplySeq = target.latestReplySeq ?? 0;
+		const originalTargetEventIds = new Set(Object.keys(target.eventFingerprints));
+		const eventsById = new Map(target.events.map((event) => [event.id, event]));
+		const targetContent = new Map(target.events.map((event) => [eventFingerprint(event, false), event]));
+		const fingerprints = { ...target.eventFingerprints };
+		const eventAliases = { ...target.eventAliases };
+		const duplicateToTarget = new Map();
+		for (const [eventId, fingerprint] of Object.entries(duplicate.eventFingerprints)) {
+			if (own(fingerprints, eventId) && fingerprints[eventId] !== fingerprint) {
+				const targetEvent = target.events.find((item) => item.id === eventId);
+				const duplicateEvent = duplicate.events.find((item) => item.id === eventId);
+				if (!targetEvent || !duplicateEvent || eventFingerprint(targetEvent, false) !== eventFingerprint(duplicateEvent, false)
+					|| !fingerprintMatchesEvent(fingerprints[eventId], targetEvent) || !fingerprintMatchesEvent(fingerprint, duplicateEvent)) {
+					fail(409, 'event_conflict', 'Duplicate Work cards contain conflicting event ids');
+				}
+			}
+			safeSet(fingerprints, eventId, fingerprint);
+		}
+		for (const event of duplicate.events) {
+			const current = eventsById.get(event.id);
+			if (current && (current.kind !== event.kind || current.text !== event.text || current.at !== event.at
+				|| JSON.stringify(current.links) !== JSON.stringify(event.links))) {
+				fail(409, 'event_conflict', 'Duplicate Work cards contain conflicting event ids');
+			}
+			if (current) duplicateToTarget.set(event.id, current.id);
+			else {
+				const sameContent = targetContent.get(eventFingerprint(event, false));
+				if (sameContent) {
+					duplicateToTarget.set(event.id, sameContent.id);
+					safeSet(eventAliases, event.id, sameContent.id);
+				} else {
+					eventsById.set(event.id, clone(event));
+					duplicateToTarget.set(event.id, event.id);
+				}
+			}
+		}
+		for (const [aliasId, canonicalId] of Object.entries(duplicate.eventAliases || {})) {
+			safeSet(eventAliases, aliasId, duplicateToTarget.get(canonicalId) || canonicalId);
+		}
+		target.eventFingerprints = fingerprints;
+		target.eventAliases = eventAliases;
+		if (Object.keys(fingerprints).length > MAX_EVENT_IDS_PER_CARD) fail(503, 'capacity', 'Event deduplication history is full for this session');
+		target.events = [...eventsById.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_RETAINED_EVENTS);
+		const targetUnreadEventIds = new Set(target.events.filter((event) => target.unreadSeqs.includes(event.seq)).map((event) => event.id));
+		const unread = new Set(target.unreadSeqs);
+		for (const seq of duplicate.unreadSeqs) {
+			const event = duplicate.events.find((item) => item.seq === seq);
+			const canonicalId = event && duplicateToTarget.get(event.id);
+			if (!event || !canonicalId || originalTargetEventIds.has(canonicalId)) continue;
+			if (seq > target.readThrough && !targetUnreadEventIds.has(canonicalId)) unread.add(seq);
+		}
+		target.unreadSeqs = [...unread].sort((a, b) => a - b);
+		target.latestSeq = Math.max(target.latestSeq, duplicate.latestSeq);
+		target.latestUserSeq = Math.max(target.latestUserSeq, duplicate.latestUserSeq);
+		target.latestAttentionSeq = Math.max(target.latestAttentionSeq, duplicate.latestAttentionSeq);
+		target.attentionResolvedSeq = Math.max(target.attentionResolvedSeq ?? 0, duplicate.attentionResolvedSeq ?? 0);
+		target.latestReplySeq = Math.max(target.latestReplySeq ?? 0, duplicate.latestReplySeq ?? 0);
+		if (duplicate.latestUserSeq > oldLatestUserSeq && duplicate.latestRequest) target.latestRequest = duplicate.latestRequest;
+		if (duplicate.latestReplySeq > oldLatestReplySeq) {
+			target.summary = duplicate.summary;
+			target.lastReplyAt = duplicate.lastReplyAt;
+		}
+		target.eventBaselineCaptured ||= duplicate.eventBaselineCaptured;
+	}
+
+	function mergeCardInto(target, duplicate, nextCards, at) {
+		target = cardById(target.cardId) || target;
+		duplicate = cardById(duplicate.cardId) || duplicate;
+		if (target.cardId === duplicate.cardId) return target;
+		if (target.bridgeId !== duplicate.bridgeId || target.agent !== duplicate.agent) {
+			fail(409, 'reconnect_conflict', 'Work cards cannot be merged across bridges or agents');
+		}
+		mergeCardHistory(target, duplicate);
+		for (const command of Object.values(data.commands)) {
+			if (command.cardId !== duplicate.cardId) continue;
+			command.cardId = target.cardId;
+			if (command.state === 'queued') {
+				command.state = 'failed';
+				command.error = 'Target identity changed while duplicate Work history was merged.';
+				command.finishedAt = at;
+			} else if (command.state === 'claimed') {
+				command.state = 'unknown';
+				command.error = 'Delivery status is unknown after duplicate Work history was merged.';
+				command.finishedAt = at;
+			}
+		}
+		for (const [sourceId, owner] of Object.entries(data.sourceOwners)) {
+			if (owner.cardId === duplicate.cardId || canonicalCardId(owner.cardId) === target.cardId) {
+				safeSet(data.sourceOwners, sourceId, { bridgeId: target.bridgeId, cardId: target.cardId });
+			}
+		}
+		const aliases = Object.keys(data.mergedCards);
+		for (const alias of aliases) if (canonicalCardId(alias) === duplicate.cardId) safeSet(data.mergedCards, alias, target.cardId);
+		safeSet(data.mergedCards, duplicate.cardId, target.cardId);
+		if (own(nextCards, duplicate.cardId)) delete nextCards[duplicate.cardId];
+		delete data.cards[duplicate.cardId];
+		return target;
+	}
+
 	function getCard(id) {
 		const cardId = string(id, 'id', MAX_ID);
-		const card = data.cards[cardId];
-		if (!own(data.cards, cardId) || !card) fail(404, 'not_found', 'Work session not found');
+		const card = cardById(cardId);
+		if (!card) fail(404, 'not_found', 'Work session not found');
 		return card;
 	}
 
@@ -303,17 +433,65 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 				const additions = [];
 				const nextCards = {};
 				const seenCards = new Set();
+				const activeNativeKeys = new Set(inputSessions
+					.filter((session) => session.identity.sessionId && session.connected && session.state !== 'offline')
+					.map((session) => `${session.agent}\0${session.identity.sessionId}`));
+				const activeReconnectSources = new Set(inputSessions
+					.filter((session) => session.identity.sessionId && session.connected && session.state !== 'offline' && session.reconnectFromSourceId)
+					.map((session) => session.reconnectFromSourceId));
 				for (const session of inputSessions) {
 					const owner = own(data.sourceOwners, session.sourceId) ? data.sourceOwners[session.sourceId] : null;
 					if (owner && owner.bridgeId !== bridgeId) fail(409, 'source_owned', 'sourceId is already owned by another bridge');
-					let card = owner ? data.cards[owner.cardId] : null;
-					let promoted = false;
-					if (!card && session.identity.sessionId) {
-						const candidates = Object.values(data.cards).filter((candidate) => candidate.bridgeId === bridgeId
-							&& candidate.serverSession === serverSession && !candidate.identity.sessionId
-							&& sameFallbackProcess(candidate.identity, session.identity));
-						if (candidates.length === 1) { card = candidates[0]; promoted = true; }
+					let card = owner ? cardById(owner.cardId) : null;
+					if (!session.identity.sessionId && card && (activeReconnectSources.has(session.sourceId)
+						|| (card.identity.sessionId && activeNativeKeys.has(`${card.agent}\0${card.identity.sessionId}`)))) {
+						seenCards.add(card.cardId);
+						continue;
 					}
+					let promoted = false;
+					if (session.reconnectFromSourceId) {
+						if (!session.identity.sessionId) fail(409, 'reconnect_conflict', 'Reconnect links require a native session id');
+						const link = own(data.sourceOwners, session.reconnectFromSourceId) ? data.sourceOwners[session.reconnectFromSourceId] : null;
+						if (!link) fail(409, 'reconnect_not_found', 'Reconnect source does not exist in Work history');
+						if (link.bridgeId !== bridgeId) fail(409, 'source_owned', 'Reconnect source belongs to another bridge');
+						const linked = cardById(link.cardId);
+						if (!linked || linked.bridgeId !== bridgeId || linked.agent !== session.agent
+							|| (linked.identity.sessionId && linked.identity.sessionId !== session.identity.sessionId)) {
+							fail(409, 'reconnect_conflict', 'Reconnect source does not match this bridge, agent, and native session');
+						}
+						if (card && card.cardId !== linked.cardId) {
+							if (card.bridgeId !== bridgeId || card.agent !== session.agent || card.identity.sessionId !== session.identity.sessionId) {
+								fail(409, 'reconnect_conflict', 'The current source already belongs to a different native session');
+							}
+							card = mergeCardInto(linked, card, nextCards, at);
+							promoted = true;
+						} else card = linked;
+						for (const candidate of Object.values(data.cards)) {
+							if (candidate.cardId !== card.cardId && candidate.bridgeId === bridgeId && candidate.agent === session.agent
+								&& candidate.identity.sessionId === session.identity.sessionId) {
+								card = mergeCardInto(card, candidate, nextCards, at);
+								promoted = true;
+							}
+						}
+					} else if (session.identity.sessionId) {
+						const allCards = [...Object.values(data.cards), ...Object.values(nextCards)];
+						const exact = allCards.filter((candidate) => candidate.bridgeId === bridgeId
+							&& candidate.agent === session.agent && candidate.identity.sessionId === session.identity.sessionId);
+						if (card && !exact.some((candidate) => candidate.cardId === card.cardId) && exact.length) {
+							fail(409, 'native_identity_ambiguous', 'A reconnect source is required to join this native session to existing Work history');
+						}
+						if (!card && exact.length > 1) fail(409, 'native_identity_ambiguous', 'Multiple Work histories match this native session; a reconnect source is required');
+						if (!card && exact.length === 1) { card = exact[0]; promoted = true; }
+						if (!card) {
+							const candidates = Object.values(data.cards).filter((candidate) => candidate.bridgeId === bridgeId
+								&& candidate.agent === session.agent && !candidate.identity.sessionId && sameFallbackProcess(candidate.identity, session.identity));
+							if (candidates.length === 1) { card = candidates[0]; promoted = true; }
+							else if (candidates.length > 1) fail(409, 'native_identity_ambiguous', 'Multiple fallback Work histories match this native session');
+						}
+					}
+					if (card && (card.bridgeId !== bridgeId || card.agent !== session.agent)) fail(409, 'source_owned', 'sourceId is already owned by another bridge or agent');
+					if (card?.identity.sessionId && session.identity.sessionId && card.identity.sessionId !== session.identity.sessionId) fail(409, 'source_identity_conflict', 'sourceId is already owned by another native session');
+					if (!card && owner) fail(409, 'source_owned', 'sourceId history is unavailable');
 					const isNew = !card;
 					if (!card) {
 						if (Object.keys(data.cards).length + Object.keys(nextCards).length >= MAX_TRACKED_SESSIONS) {
@@ -325,10 +503,10 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 							tabId: session.tabId ?? null, tab: session.tab, title: session.title, agent: session.agent,
 							state: session.state, connected: session.connected, transcriptAvailable: session.transcriptAvailable, historyWindow: session.historyWindow ?? null,
 							askEnabled: session.askEnabled, askDisabledReason: session.askDisabledReason ?? null,
-							createdAt: at, updatedAt: at, latestSeq: 0, latestUserSeq: 0, latestAttentionSeq: 0, attentionResolvedSeq: 0,
+							createdAt: at, updatedAt: at, latestSeq: 0, latestUserSeq: 0, latestAttentionSeq: 0, attentionResolvedSeq: 0, latestReplySeq: 0,
 							latestRequest: null, summary: null, lastReplyAt: null,
 							eventBaselineCaptured: session.transcriptAvailable,
-							readThrough: 0, unreadSeqs: [], events: [], eventFingerprints: {},
+							readThrough: 0, unreadSeqs: [], events: [], eventFingerprints: {}, eventAliases: {},
 						};
 						nextCards[card.cardId] = card;
 					} else if (card.bridgeId !== bridgeId) {
@@ -344,7 +522,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 						: session.identity;
 					const identityChanged = identityKey(card.identity) !== identityKey(incomingIdentity);
 					const serverSessionChanged = card.serverSession !== serverSession;
-					const isBaseline = isNew || (!card.eventBaselineCaptured && session.transcriptAvailable);
+					const isBaseline = isNew || (!card.eventBaselineCaptured && card.latestSeq === 0 && session.transcriptAvailable);
 					Object.assign(card, {
 						identity: clone(incomingIdentity), machine, serverSession,
 						workspaceId: session.workspaceId ?? null, workspace: session.workspace,
@@ -352,30 +530,47 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 						state: session.state, connected: session.connected, transcriptAvailable: session.transcriptAvailable, historyWindow: session.historyWindow ?? null,
 						askEnabled: session.askEnabled, askDisabledReason: session.askDisabledReason ?? null, updatedAt: at,
 					});
-					if (promoted) card.sourceId = session.sourceId;
+					if (promoted || session.reconnectFromSourceId) card.sourceId = session.sourceId;
 					safeSet(data.sourceOwners, session.sourceId, { bridgeId, cardId: card.cardId });
 					seenCards.add(card.cardId);
 					if (identityChanged || serverSessionChanged || !session.connected || session.state === 'offline' || !session.askEnabled) {
 						for (const command of Object.values(data.commands)) {
 							const unsafeAsk = command.kind === 'ask' && !session.askEnabled;
-							if (command.cardId === card.cardId && command.state === 'queued' && (identityChanged || serverSessionChanged || !session.connected || session.state === 'offline' || unsafeAsk)) {
-								command.state = 'failed';
-								command.error = identityChanged || serverSessionChanged ? 'Target identity changed before delivery.' : unsafeAsk ? 'Asking is disabled for this session.' : 'Target session is offline.';
+							const invalid = identityChanged || serverSessionChanged || !session.connected || session.state === 'offline' || unsafeAsk;
+							if (command.cardId === card.cardId && invalid && ['queued', 'claimed'].includes(command.state)) {
+								command.state = command.state === 'claimed' ? 'unknown' : 'failed';
+								command.error = command.state === 'unknown'
+									? 'Delivery status is unknown because the target identity changed or went offline.'
+									: identityChanged || serverSessionChanged ? 'Target identity changed before delivery.' : unsafeAsk ? 'Asking is disabled for this session.' : 'Target session is offline.';
 								command.finishedAt = at;
 							}
 						}
 					}
 					const known = new Set(Object.keys(card.eventFingerprints));
+					const verifiedReconnect = Boolean(session.reconnectFromSourceId || promoted);
 					for (const event of session.events) {
 						const fingerprint = eventFingerprint(event);
 						if (known.has(event.id)) {
 							if (card.eventFingerprints[event.id] === eventFingerprint(event, false)) {
 								safeSet(card.eventFingerprints, event.id, fingerprint);
 								const stored = card.events.find((item) => item.id === event.id);
-								if (stored) stored.needsYou = event.needsYou;
+								if (stored) { stored.needsYou = event.needsYou; updateAttention(card, event, stored.seq); }
 							}
 							else if (card.eventFingerprints[event.id] !== fingerprint) fail(409, 'event_conflict', 'An event id was reused for different content');
 							continue;
+						}
+						if (verifiedReconnect) {
+							const equivalent = card.events.find((stored) => eventFingerprint(stored, false) === eventFingerprint(event, false));
+							if (equivalent) {
+								if (known.size >= MAX_EVENT_IDS_PER_CARD) fail(503, 'capacity', 'Event deduplication history is full for this session');
+								equivalent.needsYou = event.needsYou;
+								updateAttention(card, event, equivalent.seq);
+								safeSet(card.eventFingerprints, equivalent.id, eventFingerprint(equivalent));
+								known.add(event.id);
+								safeSet(card.eventFingerprints, event.id, fingerprint);
+								safeSet(card.eventAliases, event.id, equivalent.id);
+								continue;
+							}
 						}
 						if (known.size >= MAX_EVENT_IDS_PER_CARD) fail(503, 'capacity', 'Event deduplication history is full for this session');
 						known.add(event.id);
@@ -386,7 +581,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 						if (event.kind === 'user') { card.latestUserSeq = stored.seq; card.latestRequest = event.text; }
 						if (event.needsYou || event.kind === 'attention') card.latestAttentionSeq = stored.seq;
 						else if (event.kind === 'reply' && stored.seq > card.latestAttentionSeq) card.attentionResolvedSeq = stored.seq;
-						if (event.kind === 'reply' || event.kind === 'attention') { card.summary = event.text.slice(0, 1_200); card.lastReplyAt = event.at; }
+						if (event.kind === 'reply' || event.kind === 'attention') { card.summary = event.text.slice(0, 1_200); card.lastReplyAt = event.at; card.latestReplySeq = stored.seq; }
 						if (!isBaseline && ['reply', 'attention'].includes(event.kind)) card.unreadSeqs.push(stored.seq);
 						additions.push({ cardId: card.cardId, event: publicEvent(stored) });
 					}
@@ -404,14 +599,14 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 						card.state = 'offline';
 						card.updatedAt = at;
 						for (const command of Object.values(data.commands)) {
-							if (command.cardId === card.cardId && command.state === 'queued') {
-								command.state = 'failed'; command.error = 'Target session is no longer in the bridge inventory.'; command.finishedAt = at;
+							if (command.cardId === card.cardId && ['queued', 'claimed'].includes(command.state)) {
+								command.state = command.state === 'claimed' ? 'unknown' : 'failed'; command.error = command.state === 'unknown' ? 'Delivery status is unknown because the target left the bridge inventory.' : 'Target session is no longer in the bridge inventory.'; command.finishedAt = at;
 							}
 						}
 					}
 				}
 				persist();
-				return { sessions: inputSessions.map((session) => sessionView(data, data.cards[data.sourceOwners[session.sourceId].cardId], at)), eventsAdded: additions };
+				return { sessions: inputSessions.map((session) => sessionView(data, cardById(data.sourceOwners[session.sourceId].cardId), at)), eventsAdded: additions };
 			} catch (error) {
 				data = before;
 				throw error;
@@ -423,12 +618,16 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 			const connections = Object.values(data.connections)
 				.filter((connection) => online(connection, at))
 				.map((connection) => ({ bridgeId: connection.bridgeId, machine: connection.machine, lastSeenAt: connection.lastSeenAt }));
-			return { enabled: true, bridgeOnline: connections.length > 0, connections, sessions: Object.values(data.cards).map((card) => sessionView(data, card, at)) };
+			return { enabled: true, bridgeOnline: connections.length > 0, connections, sessions: Object.values(data.cards).filter((card) => !own(data.mergedCards, card.cardId)).map((card) => sessionView(data, card, at)) };
+		},
+
+		mergedCards() {
+			return Object.keys(data.mergedCards).map((mergedCardId) => ({ mergedCardId, canonicalCardId: canonicalCardId(mergedCardId) }));
 		},
 
 		bridgeHistoryTargets(bridgeId) {
 			const id = normalizeBridgeId(bridgeId);
-			return Object.values(data.cards)
+			return Object.values(data.cards).filter((card) => !own(data.mergedCards, card.cardId))
 				.filter((card) => card.bridgeId === id && !card.transcriptAvailable)
 				.map((card) => ({
 					sourceId: card.sourceId, identity: clone(card.identity),
