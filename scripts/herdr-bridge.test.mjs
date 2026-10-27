@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -276,6 +277,47 @@ test('hook registration accepts a matching native Pi pane without agent_session 
 	assert.deepEqual(result, { registered: true, paneId: 'w1:p1', agent: 'pi', sessionId: 'hook-session' });
 	assert.equal(saved.terminalId, 'term-pi');
 	assert.equal(saved.sessionId, 'hook-session');
+});
+
+async function registerPiHookUsingStateLock(directory) {
+	const sessionDirectory = path.join(directory, '.pi', 'agent', 'sessions');
+	await mkdir(sessionDirectory, { recursive: true });
+	const transcriptPath = path.join(sessionDirectory, '_hook-session.jsonl');
+	await writeFile(transcriptPath, `${JSON.stringify({ type: 'session', id: 'hook-session' })}\n`);
+	return writeHookIdentity({ agent: 'pi', session_id: 'hook-session', transcript_path: transcriptPath }, {
+		paneId: 'w1:p1', home: directory,
+		getPane: async () => ({ terminal_id: 'term-pi', pane_id: 'w1:p1', agent: 'pi' }),
+		getProcessIdentity: async () => 7331,
+		getProcessStartedAt: async () => 'Mon Oct 26 10:00:00 2026',
+	});
+}
+
+test('state lock recovers immediately when its recorded owner process is dead', async (t) => {
+	const { directory, filename } = await withTempState(t);
+	const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+	await new Promise((resolve, reject) => {
+		child.once('spawn', resolve);
+		child.once('error', reject);
+	});
+	const deadPid = child.pid;
+	child.kill('SIGKILL');
+	await new Promise((resolve) => child.once('exit', resolve));
+	const lockPath = `${filename}.lock`;
+	await writeFile(lockPath, `${deadPid}\n${Date.now()}\n`);
+	await registerPiHookUsingStateLock(directory);
+	assert.equal(JSON.parse(await readFile(filename, 'utf8')).hookSessions['pi:hook-session'].sessionId, 'hook-session');
+	await assert.rejects(stat(lockPath), { code: 'ENOENT' });
+});
+
+test('state lock never steals a long-lived lock whose owner process is alive', async (t) => {
+	const { directory, filename } = await withTempState(t);
+	const lockPath = `${filename}.lock`;
+	const contents = `${process.pid}\n${Date.now() - 600_000}\n`;
+	await writeFile(lockPath, contents);
+	const old = new Date(Date.now() - 600_000);
+	await utimes(lockPath, old, old);
+	await assert.rejects(registerPiHookUsingStateLock(directory), /Bridge state is busy/);
+	assert.equal(await readFile(lockPath, 'utf8'), contents);
 });
 
 test('duplicate agent session IDs collapse to a stable primary pane and merge transcript events', async (t) => {

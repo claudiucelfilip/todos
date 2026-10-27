@@ -68,6 +68,24 @@ export async function resolveHerdrPath({ executable = 'herdr', execFile = execFi
 	return realpathFn(candidate);
 }
 
+function isBootstrapIoError(error) {
+	const exitCode = Number(error?.code ?? error?.exitCode);
+	const details = `${error?.stderr ?? ''} ${error?.message ?? ''}`;
+	return exitCode === 5 && /(?:input\/output|i\/o) error/i.test(details);
+}
+
+export async function bootstrapAgent(execFile, domain, plistPath, { sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
+	const delays = [250, 500];
+	for (let attempt = 0; ; attempt++) {
+		try {
+			return await execFile('launchctl', ['bootstrap', domain, plistPath], { timeout: 10_000 });
+		} catch (error) {
+			if (!isBootstrapIoError(error) || attempt >= delays.length) throw error;
+			await sleep(delays[attempt]);
+		}
+	}
+}
+
 function xml(value) {
 	return String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;');
 }
@@ -229,7 +247,7 @@ export async function installPlan(plan, deps = {}) {
 		if (/could not find|not found|no such process|service is not loaded/i.test(`${error.stderr || ''} ${error.message || ''}`)) return;
 		throw error;
 	});
-	await execFile('launchctl', ['bootstrap', domain, plan.paths.plistPath], { timeout: 10_000 });
+	await bootstrapAgent(execFile, domain, plan.paths.plistPath, { sleep: deps.sleep });
 	let state = 'unknown';
 	try {
 		const { stdout } = await execFile('launchctl', ['print', `${domain}/${LABEL}`], { timeout: 10_000 });

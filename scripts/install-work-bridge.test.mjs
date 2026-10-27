@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-	buildPiExtension, buildPlist, discoverSocket, installPlan, makePlan, mergeCodexHooks, resolveHerdrPath,
+	bootstrapAgent, buildPiExtension, buildPlist, discoverSocket, installPlan, makePlan, mergeCodexHooks, resolveHerdrPath,
 	parseArgs, parseHerdrSocket, runInstaller, validateBase,
 } from './install-work-bridge.mjs';
 
@@ -45,6 +45,30 @@ test('Herdr executable is resolved with which and realpath before PATH construct
 	});
 	assert.deepEqual(calls[0], ['/usr/bin/which', ['herdr']]);
 	assert.equal(resolved, '/private/opt/homebrew/bin/herdr');
+});
+
+test('launchctl bootstrap retries only transient exit-5 I/O failures', async () => {
+	const waits = [];
+	let attempts = 0;
+	const retried = await bootstrapAgent(async (_command, args) => {
+		assert.deepEqual(args, ['bootstrap', 'gui/501', '/fixture/bridge.plist']);
+		if (attempts++ === 0) {
+			const error = new Error('launchctl bootstrap failed: 5: Input/output error');
+			error.code = 5;
+			error.stderr = 'Bootstrap failed: 5: Input/output error';
+			throw error;
+		}
+		return { stdout: 'started' };
+	}, 'gui/501', '/fixture/bridge.plist', { sleep: async ms => waits.push(ms) });
+	assert.deepEqual(retried, { stdout: 'started' });
+	assert.equal(attempts, 2);
+	assert.deepEqual(waits, [250]);
+	let permanentAttempts = 0;
+	const permanent = new Error('launchctl bootstrap failed: 5: Service already loaded');
+	permanent.code = 5;
+	permanent.stderr = 'Bootstrap failed: 5: Service already loaded';
+	await assert.rejects(bootstrapAgent(async () => { permanentAttempts++; throw permanent; }, 'gui/501', '/fixture/bridge.plist', { sleep: async () => assert.fail('non-I/O error must not retry') }), error => error === permanent);
+	assert.equal(permanentAttempts, 1);
 });
 
 test('Codex hooks merge without dropping existing hooks or duplicating Work hooks', () => {

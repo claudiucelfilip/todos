@@ -69,6 +69,39 @@ async function atomicWriteState(state) {
 	await rename(temporary, filename);
 }
 
+async function lockSnapshot(filename) {
+	try {
+		const info = await lstat(filename);
+		if (!info.isFile() || info.isSymbolicLink()) return null;
+		const contents = await readFile(filename, 'utf8');
+		const current = await lstat(filename);
+		if (current.dev !== info.dev || current.ino !== info.ino) return null;
+		return { info, contents };
+	} catch (error) {
+		if (error.code === 'ENOENT') return null;
+		throw error;
+	}
+}
+
+async function recoverStaleLock(filename) {
+	const snapshot = await lockSnapshot(filename);
+	if (!snapshot) return false;
+	const pid = Number(snapshot.contents.split(/\r?\n/, 1)[0]);
+	let stale = false;
+	if (Number.isSafeInteger(pid) && pid > 0) {
+		try { process.kill(pid, 0); } catch (error) { stale = error.code === 'ESRCH'; }
+	} else {
+		stale = Date.now() - snapshot.info.mtimeMs > 300_000;
+	}
+	if (!stale) return false;
+	const current = await lockSnapshot(filename);
+	if (!current || current.info.dev !== snapshot.info.dev || current.info.ino !== snapshot.info.ino || current.contents !== snapshot.contents) return false;
+	try { await unlink(filename); return true; } catch (error) {
+		if (error.code === 'ENOENT') return false;
+		throw error;
+	}
+}
+
 async function withStateLock(fn) {
 	const filename = `${statePath()}.lock`;
 	await mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
@@ -80,12 +113,7 @@ async function withStateLock(fn) {
 			break;
 		} catch (error) {
 			if (error.code !== 'EEXIST') throw error;
-			try {
-				const lock = await stat(filename);
-				if (Date.now() - lock.mtimeMs > 300_000) await unlink(filename);
-			} catch (statError) {
-				if (statError.code !== 'ENOENT') throw statError;
-			}
+			await recoverStaleLock(filename);
 			await new Promise((resolve) => setTimeout(resolve, 50));
 		}
 	}
