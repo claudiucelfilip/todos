@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { boardColumns, initialBoardSelection, WORK_BOARD_LABELS, belongsToColumn } from '../src/lib/board-columns';
-import { askDisabledReason, canAskSession, canTargetSession, includeDoneForWorkFilter, newWorkRequestId, parseWorkFilter, reuseRequestAttempt, targetDisabledReason, workFilterStorageKey } from '../src/lib/work-helpers';
+import { askDisabledReason, canAskSession, canTargetSession, includeDoneForWorkFilter, newWorkRequestId, parseWorkFilter, reuseRequestAttempt, targetDisabledReason, visibleWorkSessions, workFilterStorageKey } from '../src/lib/work-helpers';
 
 const connected = {
   connected: true,
@@ -37,6 +37,10 @@ assert.equal(includeDoneForWorkFilter(true, true, 'unread'), true, 'Unread inclu
 assert.equal(includeDoneForWorkFilter(true, true, 'needs-you'), true, 'Needs you includes matching Done sessions in Notes');
 assert.equal(includeDoneForWorkFilter(true, true, 'all'), false, 'the normal Notes finished-card rule remains under All');
 assert.equal(includeDoneForWorkFilter(true, false, 'unread'), false, 'other rooms keep the normal Notes finished-card rule');
+assert.deepEqual(visibleWorkSessions(
+  [{ cardId: 'todo' }, { cardId: 'done' }, { cardId: 'archived' }, { cardId: 'deleted' }],
+  [{ id: 'todo' }, { id: 'done' }, { id: 'archived', archivedAt: '2026-10-27T00:00:00Z' }],
+), [{ cardId: 'todo' }, { cardId: 'done' }], 'toolbar targets include Done cards and exclude archived or missing cards');
 const lanes = boardColumns(stages, WORK_BOARD_LABELS);
 const workCards = stages.map((stage, index) => ({ id: `work-${index}`, labels: [stage.id], archivedAt: null, draft: false }));
 assert.deepEqual(lanes.map((lane) => workCards.filter((card) => belongsToColumn(card as never, lane.status)).map((card) => card.id)), [['work-0'], ['work-1'], ['work-2'], ['work-3']], 'one session card appears in each Work lane');

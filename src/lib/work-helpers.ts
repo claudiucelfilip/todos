@@ -7,6 +7,13 @@ export interface WorkTarget {
 
 export interface RequestAttempt { fingerprint: string; requestId: string }
 
+export function visibleWorkSessions<T extends { cardId: string }>(
+  sessions: T[], cards: { id: string; archivedAt?: string | null }[],
+): T[] {
+  const available = new Set(cards.filter((card) => !card.archivedAt).map((card) => card.id));
+  return sessions.filter((session) => available.has(session.cardId));
+}
+
 export function workFilterStorageKey(accountId: string, roomId: string): string {
   return `todos:work-filter:${accountId}:${roomId}`;
 }

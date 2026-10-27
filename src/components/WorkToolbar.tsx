@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
-import { canAskSession, reuseRequestAttempt, targetDisabledReason, type RequestAttempt } from '../lib/work-helpers';
+import { useStore } from '../hooks/useStore';
+import { canAskSession, reuseRequestAttempt, targetDisabledReason, visibleWorkSessions, type RequestAttempt } from '../lib/work-helpers';
 import { useWork } from '../lib/work';
 import './WorkPanel.css';
 
@@ -11,6 +12,7 @@ const FILTERS = [
 
 export default function WorkToolbar() {
   const work = useWork();
+  const store = useStore();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
@@ -18,11 +20,12 @@ export default function WorkToolbar() {
   const checkAttempt = useRef<RequestAttempt | null>(null);
   if (!work.roomWork) return null;
 
-  const shown = work.sessions.filter((session) => work.filter === 'all' || (work.filter === 'needs-you' ? session.needsYou : session.unread > 0));
+  const sessions = visibleWorkSessions(work.sessions, store.cards);
+  const shown = sessions.filter((session) => work.filter === 'all' || (work.filter === 'needs-you' ? session.needsYou : session.unread > 0));
   const counts = {
-    all: work.sessions.length,
-    'needs-you': work.sessions.filter((session) => session.needsYou).length,
-    unread: work.sessions.filter((session) => session.unread > 0).length,
+    all: sessions.length,
+    'needs-you': sessions.filter((session) => session.needsYou).length,
+    unread: sessions.filter((session) => session.unread > 0).length,
   };
   const selectable = shown.filter(canAskSession);
   const selected = selectable.filter((session) => selectedIds.includes(session.cardId));

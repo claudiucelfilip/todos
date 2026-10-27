@@ -12,6 +12,7 @@ const execFile = promisify(execFileCallback);
 const HOME = homedir();
 const DEFAULT_STATE_PATH = path.join(HOME, '.local', 'state', 'todos-work', 'herdr-bridge.json');
 const MAX_JSON_BYTES = 1024 * 1024;
+const MAX_API_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_BYTES_PER_TRANSCRIPT_CYCLE = 128 * 1024;
 const LOOP_INTERVAL_MS = 3000;
 const SUPPORTED_TRANSCRIPT_AGENTS = new Set(['claude', 'codex', 'pi']);
@@ -480,7 +481,7 @@ async function apiRequest(route, { method = 'GET', body, token, base } = {}) {
 		signal: AbortSignal.timeout(15_000),
 	});
 	const text = await response.text();
-	if (text.length > MAX_JSON_BYTES) throw new Error(`Work API response too large (${response.status})`);
+	if (Buffer.byteLength(text, 'utf8') > MAX_API_RESPONSE_BYTES) throw new Error(`Work API response too large (${response.status})`);
 	let value = {};
 	if (text) {
 		try { value = JSON.parse(text); } catch { throw new Error(`Work API returned invalid JSON (${response.status})`); }

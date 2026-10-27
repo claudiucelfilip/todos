@@ -253,7 +253,7 @@ try {
 	try { sync(cappedStore, 'bridge-cap', [session('overflow')]); } catch (error) { capacityError = error; }
 	assert.equal(capacityError?.status, 503);
 	assert.equal(capacityError?.code, 'capacity');
-	assert.match(capacityError?.message || '', /10,000-session limit.*Archive old sessions/);
+	assert.match(capacityError?.message || '', /Work updates stopped.*10,000-session history limit/);
 	assert.equal(Object.keys(JSON.parse(fs.readFileSync(cappedFile, 'utf8')).cards).length, 10_000, 'capacity rejection preserves old history');
 
 	expectWorkError(() => sync(work, 'bridge-a', [session('bad-link', [event('e', 'reply', 'hello', now.toISOString(), [{ title: 'unsafe', url: 'javascript:alert(1)' }])])]), 400, 'invalid_input');

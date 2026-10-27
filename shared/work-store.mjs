@@ -213,7 +213,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 	function persist() {
 		data.updatedAt = clock();
 		const serialized = JSON.stringify(data);
-		if (Buffer.byteLength(serialized) > MAX_STORE_BYTES) fail(503, 'capacity', 'Work history reached its 64 MB limit. Archive old sessions before connecting more.');
+		if (Buffer.byteLength(serialized) > MAX_STORE_BYTES) fail(503, 'capacity', 'Work updates stopped because the 64 MB history limit was reached.');
 		const directory = path.dirname(file);
 		fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 		const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
@@ -317,7 +317,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 					const isNew = !card;
 					if (!card) {
 						if (Object.keys(data.cards).length + Object.keys(nextCards).length >= MAX_TRACKED_SESSIONS) {
-							fail(503, 'capacity', 'Work history reached the 10,000-session limit. Archive old sessions before connecting more.');
+							fail(503, 'capacity', 'Work updates stopped because the 10,000-session history limit was reached.');
 						}
 						card = {
 							cardId: randomUUID(), sourceId: session.sourceId, bridgeId, machine, serverSession,
