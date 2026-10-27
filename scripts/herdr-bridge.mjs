@@ -195,7 +195,11 @@ export async function getHerdrContext(machine = process.env.HERDR_WORK_MACHINE |
 export function findAgentProcess(processes, agent) {
 	if (!Array.isArray(processes)) return null;
 	const target = String(agent || '').toLowerCase();
-	const match = processes.find((process) => {
+	const direct = processes.find((process) => {
+		const names = [process.name, process.argv0].filter(Boolean).map((value) => path.basename(String(value)).toLowerCase());
+		return Number.isInteger(process.pid) && process.pid > 0 && names.includes(target);
+	});
+	const match = direct || processes.find((process) => {
 		const names = [process.name, process.argv0].filter(Boolean).map((value) => path.basename(String(value)).toLowerCase());
 		const command = String(process.cmdline || (process.argv || []).join(' ')).toLowerCase();
 		return names.includes(target) || command.includes(`/${target}`) || command === target;
@@ -209,6 +213,25 @@ async function processIdentity(pane) {
 	let response;
 	try { response = JSON.parse(output); } catch { return null; }
 	return findAgentProcess(response?.result?.process_info?.foreground_processes, pane.agent);
+}
+
+export function codexResumeId(processes, processId) {
+	const process = Array.isArray(processes) ? processes.find((item) => item.pid === processId) : null;
+	const argv = process?.argv;
+	if (process?.name !== 'codex' || !Array.isArray(argv) || path.basename(String(argv[0])) !== 'codex' || argv[1] !== 'resume' || !safeSessionId(argv[2]) || argv.length !== 3) return null;
+	return argv[2];
+}
+
+async function codexResumeHookForPane(pane, processId) {
+	if (pane.agent !== 'codex' || !processId) return null;
+	const output = await herdr(['pane', 'process-info', '--pane', pane.pane_id]).catch(() => null);
+	if (!output) return null;
+	let response;
+	try { response = JSON.parse(output); } catch { return null; }
+	const sessionId = codexResumeId(response?.result?.process_info?.foreground_processes, processId);
+	if (!sessionId) return null;
+	const transcriptPath = await exactTranscriptSearch('codex', sessionId);
+	return transcriptPath ? { sessionId, transcriptPath, inferredFromResume: true } : null;
 }
 
 export function sourceIdFor(bridgeId, serverSession, pane, hook) {
@@ -347,7 +370,7 @@ async function hookForPane(state, pane, processId) {
 	return await processStartedAt(processId) === entry.processStartedAt ? entry : null;
 }
 
-export async function buildInventory({ state, context, dryRun = false, readTranscripts = true, getProcessIdentity = processIdentity, resolveTranscript = transcriptFor } = {}) {
+export async function buildInventory({ state, context, dryRun = false, readTranscripts = true, getProcessIdentity = processIdentity, resolveTranscript = transcriptFor, resolveResumeHook = codexResumeHookForPane } = {}) {
 	const snapshot = context.snapshot;
 	const workspaceById = new Map(snapshot.workspaces.map((item) => [item.workspace_id, item]));
 	const tabById = new Map(snapshot.tabs.map((item) => [item.tab_id, item]));
@@ -359,7 +382,7 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 		.sort((a, b) => a.pane_id < b.pane_id ? -1 : a.pane_id > b.pane_id ? 1 : 0);
 	for (const pane of panes) {
 		const processId = await getProcessIdentity(pane);
-		const hook = await hookForPane(state, pane, processId);
+		const hook = await hookForPane(state, pane, processId) || (!pane.agent_session?.value ? await resolveResumeHook(pane, processId) : null);
 		const sourceId = sourceIdFor(state.bridgeId, context.serverSession, pane, hook);
 		if (!panesBySource.has(sourceId)) panesBySource.set(sourceId, []);
 		panesBySource.get(sourceId).push({ pane, processId, hook, sessionId: pane.agent_session?.value || hook?.sessionId });
@@ -383,13 +406,15 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 			processedPaths.add(transcriptPath);
 			try {
 				const previousState = fileCursors[transcriptPath] || (prior.file === transcriptPath && prior.offset != null ? prior : null);
-				const delta = await collectTranscriptEvents(pane.agent, transcriptPath, {
-					sourceId,
-					previousState,
-					pendingAssistant: previousState?.pendingAssistant ?? null,
-					settled: pane.agent_status === 'idle' || pane.agent_status === 'done',
-					maxBytes: MAX_BYTES_PER_TRANSCRIPT_CYCLE,
-				});
+				const delta = !previousState && hook?.inferredFromResume
+					? await collectRecentHistory(pane.agent, transcriptPath, sourceId, pane.agent_status === 'idle' || pane.agent_status === 'done')
+					: await collectTranscriptEvents(pane.agent, transcriptPath, {
+						sourceId,
+						previousState,
+						pendingAssistant: previousState?.pendingAssistant ?? null,
+						settled: pane.agent_status === 'idle' || pane.agent_status === 'done',
+						maxBytes: MAX_BYTES_PER_TRANSCRIPT_CYCLE,
+					});
 				transcriptAvailable = true;
 				if (delta.bootstrap || delta.truncated) {
 					const historicalReplies = delta.events
@@ -416,7 +441,7 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 				eventIds,
 			};
 		}
-		const { pane, processId, sessionId } = members[0];
+		const { pane, processId, sessionId } = members.find((member) => member.pane.agent_status !== 'offline') || members[0];
 		const workspace = workspaceById.get(pane.workspace_id);
 		const tab = tabById.get(pane.tab_id);
 		inventory.push({
@@ -447,6 +472,29 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 	return inventory;
 }
 
+async function collectRecentHistory(agent, file, sourceId, settled = true) {
+	const info = await stat(file);
+	const start = Math.max(0, info.size - MAX_HISTORY_SCAN_BYTES);
+	let cursor = { offset: start, lineStart: start, partialLine: '', discardingLine: start > 0 };
+	let pendingAssistant = null;
+	let events = [];
+	do {
+		const delta = await collectTranscriptEvents(agent, file, {
+			sourceId, previousState: cursor, pendingAssistant,
+			maxBytes: MAX_BYTES_PER_TRANSCRIPT_CYCLE, settled: false,
+		});
+		events = [...events, ...delta.events.filter((event) => event.kind !== 'note')].slice(-MAX_HISTORY_EVENTS);
+		cursor = { offset: delta.offset, partialLine: delta.partialLine, lineStart: delta.lineStart, discardingLine: delta.discardingLine };
+		pendingAssistant = delta.pendingAssistant;
+		if (!delta.hasMore) break;
+	} while (cursor.offset > start && cursor.offset < info.size);
+	if (settled && pendingAssistant) {
+		events = [...events, pendingAssistant].slice(-MAX_HISTORY_EVENTS);
+		pendingAssistant = null;
+	}
+	return { ...cursor, pendingAssistant, events, bootstrap: true, truncated: false };
+}
+
 export async function recoverOfflineHistory(targets, { state, activeSources = new Set(), findTranscript = async (agent, sessionId) =>
 	agent === 'claude' ? findClaudeTranscript(sessionId) : exactTranscriptSearch(agent, sessionId) } = {}) {
 	const recovered = [];
@@ -458,29 +506,17 @@ export async function recoverOfflineHistory(targets, { state, activeSources = ne
 			!safeSessionId(sessionId) || identity.agent !== agent) continue;
 		const file = await findTranscript(agent, sessionId);
 		if (!file) continue;
-		const info = await stat(file);
-		const start = Math.max(0, info.size - MAX_HISTORY_SCAN_BYTES);
-		let cursor = { offset: start, lineStart: start, partialLine: '', discardingLine: start > 0 };
-		let pendingAssistant = null;
-		let events = [];
-		do {
-			const delta = await collectTranscriptEvents(agent, file, {
-				sourceId, previousState: cursor, pendingAssistant,
-				maxBytes: MAX_BYTES_PER_TRANSCRIPT_CYCLE, settled: false,
-			});
-			events = [...events, ...delta.events.filter((event) => event.kind !== 'note')].slice(-MAX_HISTORY_EVENTS);
-			cursor = { offset: delta.offset, partialLine: delta.partialLine, lineStart: delta.lineStart, discardingLine: delta.discardingLine };
-			pendingAssistant = delta.pendingAssistant;
-			if (!delta.hasMore) break;
-		} while (cursor.offset > start && cursor.offset < info.size);
-		if (pendingAssistant) events = [...events, pendingAssistant].slice(-MAX_HISTORY_EVENTS);
-		state.transcripts[sourceId] = { files: { [file]: cursor }, eventIds: events.map((event) => event.id) };
+		const history = await collectRecentHistory(agent, file, sourceId);
+		state.transcripts[sourceId] = { files: { [file]: {
+			offset: history.offset, partialLine: history.partialLine, lineStart: history.lineStart,
+			discardingLine: history.discardingLine, pendingAssistant: history.pendingAssistant,
+		} }, eventIds: history.events.map((event) => event.id) };
 		recovered.push({
 			sourceId, identity, workspaceId: target.workspaceId, workspace: target.workspace,
 			tabId: target.tabId, tab: target.tab, title: target.title, agent,
 			state: 'offline', connected: false, transcriptAvailable: true,
 			askEnabled: false, askDisabledReason: 'Reconnect this session before sending a request.',
-			historyWindow: 'recent', events,
+			historyWindow: 'recent', events: history.events,
 		});
 	}
 	return recovered;

@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
 	buildInventory,
+	codexResumeId,
 	findAgentProcess,
 	handleCommand,
 	pollCommands,
@@ -378,6 +379,43 @@ test('duplicate agent session IDs collapse to a stable primary pane and merge tr
 	assert.equal(inventory[0].title, 'Primary pane');
 	assert.deepEqual(inventory[0].events.map((event) => event.text), ['First event.', 'Second event.']);
 	assert.equal(Object.keys(state.transcripts[inventory[0].sourceId].files).length, 2);
+	const offlineFirst = await buildInventory({
+		state: { bridgeId: 'bridge', transcripts: {}, hookSessions: {}, journal: {}, bootstrapComplete: false },
+		context: { serverSession: 'herdr', snapshot: {
+			workspaces: [{ workspace_id: 'w1', label: 'Local' }], tabs: [{ tab_id: 'w1:t1', label: 'Work' }],
+			panes: [{ ...paneA, agent_status: 'offline' }, paneB], agents: [], layouts: [],
+		} },
+		getProcessIdentity: async (pane) => pane.pane_id === paneA.pane_id ? 101 : 202,
+		resolveTranscript: async (pane) => pane.pane_id === paneA.pane_id ? firstPath : secondPath,
+	});
+	assert.equal(offlineFirst[0].identity.paneId, paneB.pane_id);
+	assert.equal(offlineFirst[0].connected, true);
+	assert.equal(offlineFirst[0].state, 'idle');
+});
+
+test('Codex resume argv identifies only the exact foreground session', async t => {
+	const processes = [{ pid: 42, name: 'codex', argv: ['/opt/bin/codex', 'resume', 'session-123'] }];
+	assert.equal(codexResumeId(processes, 42), 'session-123');
+	assert.equal(findAgentProcess([{ pid: 41, name: 'node', argv: ['node', '/opt/bin/codex', 'resume', 'session-123'] }, ...processes], 'codex'), 42);
+	assert.equal(codexResumeId(processes, 43), null);
+	assert.equal(codexResumeId([{ pid: 42, name: 'codex', argv: ['/opt/bin/codex', 'exec', 'session-123'] }], 42), null);
+	assert.equal(codexResumeId([{ pid: 42, name: 'codex', argv: ['/opt/bin/codex', 'resume', 'session-123', '--extra'] }], 42), null);
+	const dir = await mkdtemp(path.join(os.tmpdir(), 'herdr-resume-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const file = path.join(dir, 'resume.jsonl');
+	await writeFile(file, [codexRecord(1, 'prompt', 'user', 'Track this live session.'),
+		...Array.from({ length: 2500 }, (_, index) => JSON.stringify({ type: 'event_msg', ordinal: index + 2, payload: { text: 'unrelated output'.repeat(5) } }))].join('\n') + '\n');
+	const pane = { pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-1', agent: 'codex', agent_status: 'idle', terminal_title_stripped: 'Project' };
+	const inventory = await buildInventory({
+		state: { bridgeId: 'bridge', transcripts: {}, hookSessions: {}, journal: {}, bootstrapComplete: false },
+		context: { serverSession: 'herdr', snapshot: { workspaces: [{ workspace_id: 'w1', label: 'Local' }], tabs: [{ tab_id: 'w1:t1', label: 'Work' }], panes: [pane], agents: [], layouts: [] } },
+		getProcessIdentity: async () => 42,
+		resolveResumeHook: async () => ({ sessionId: 'session-123', transcriptPath: file, inferredFromResume: true }),
+		resolveTranscript: async (_pane, hook) => hook?.transcriptPath,
+	});
+	assert.equal(inventory[0].identity.sessionId, 'session-123');
+	assert.equal(inventory[0].transcriptAvailable, true);
+	assert.equal(inventory[0].events[0].text, 'Track this live session.');
 });
 
 test('unsupported recognized agents remain visible without transcript parsing and unsafe asks are disabled', async () => {

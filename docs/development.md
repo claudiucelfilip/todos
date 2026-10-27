@@ -484,6 +484,8 @@ settings.
 The bridge discovers sessions in the active Herdr session and adds workspace and tab
 labels automatically. Codex hooks register sessions at start and after a turn; an
 already-running Codex process may need a new trusted session before it loads the hooks.
+An existing `codex resume <session-id>` process can also be matched through its exact
+process arguments and verified local transcript, without waiting for a new hook.
 Pi registers at session start and after each turn. Claude needs no hook. The bridge
 reads recent user messages and final assistant replies from Claude, Codex, and Pi
 transcripts; tool output and reasoning are not shown, and it does not import full
