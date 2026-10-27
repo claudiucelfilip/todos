@@ -251,6 +251,55 @@ try {
 	expectWorkError(() => resumeSync(resume, 'server-new-again', [session('conflict-attempt', [], { identity: nativeIdentity, reconnectFromSourceId: originalSource })]), 409, 'event_conflict');
 	assert.equal(resume.overview().sessions.length, 2, 'a conflicting history merge rolls back without deleting either card');
 
+	const chronologyFile = path.join(dir, 'chronology-reconciliation.json');
+	const chronologyStore = () => createWorkStore({ file: chronologyFile, now: () => now });
+	const chronologySync = (target, sessions) => target.sync({
+		bridgeId: 'chronology-bridge', machine: 'desk', serverSession: 'chronology-server', completeInventory: true, sessions,
+	});
+	const chronology = chronologyStore();
+	const chronologyOriginalSource = 'fallback:chronology';
+	const chronologyNativeSource = 'native:chronology';
+	const chronologyFallbackIdentity = { paneId: 'pane-chronology-old', terminalId: 'terminal-chronology-old', processId: 'pid-chronology-old', agent: 'codex' };
+	const chronologyNativeIdentity = { paneId: 'pane-chronology-new', terminalId: 'terminal-chronology-new', processId: 'pid-chronology-new', sessionId: 'native-chronology', agent: 'codex' };
+	const timelineUser = event('timeline-user', 'user', 'Original request.', '2026-10-26T09:00:00.000Z');
+	const timelineReply = event('timeline-reply', 'reply', 'Initial answer.', '2026-10-26T09:01:00.000Z');
+	const timelineAttention = event('timeline-attention', 'attention', 'Please choose this option.', '2026-10-26T09:03:00.000Z');
+	const timelineSharedUser = event('native-timeline-user', 'user', timelineUser.text, timelineUser.at);
+	const timelineSharedReply = event('native-timeline-reply', 'reply', timelineReply.text, timelineReply.at);
+	const timelineOldReply = event('native-timeline-old-reply', 'reply', 'Older imported reply.', '2026-10-26T09:02:00.000Z');
+	const originalChronologySession = (events) => session(chronologyOriginalSource, events, { identity: chronologyFallbackIdentity });
+	const nativeChronologySession = (events, extra = {}) => session(chronologyNativeSource, events, {
+		identity: chronologyNativeIdentity, reconnectFromSourceId: chronologyOriginalSource, ...extra,
+	});
+	const chronologyOriginal = chronologySync(chronology, [originalChronologySession([timelineUser, timelineReply, timelineAttention])]).sessions[0];
+	chronologySync(chronology, [session(chronologyNativeSource, [timelineSharedUser, timelineSharedReply], { identity: chronologyNativeIdentity })]);
+	chronologySync(chronology, [session(chronologyNativeSource, [timelineSharedUser, timelineSharedReply, timelineOldReply], { identity: chronologyNativeIdentity })]);
+	const chronologicalNotes = [
+		event('timeline-note-1', 'note', 'Imported note one.', '2026-10-26T09:00:30.000Z'),
+		event('timeline-note-2', 'note', 'Imported note two.', '2026-10-26T09:00:40.000Z'),
+	];
+	chronologySync(chronology, [originalChronologySession([timelineUser, timelineReply, timelineAttention, ...chronologicalNotes])]);
+	const targetRead = chronology.markSeen({ id: chronologyOriginal.cardId, through: chronology.conversation(chronologyOriginal.cardId).session.latestSeq });
+	assert.equal(targetRead.unread, 0);
+	const mergedChronology = chronologySync(chronology, [nativeChronologySession([timelineSharedUser, timelineSharedReply, timelineOldReply])]);
+	assert.equal(mergedChronology.sessions[0].cardId, chronologyOriginal.cardId);
+	assert.equal(mergedChronology.sessions[0].summary, 'Please choose this option.', 'older duplicate history cannot replace the chronologically latest reply');
+	assert.equal(mergedChronology.sessions[0].lastReplyAt, timelineAttention.at);
+	assert.equal(mergedChronology.sessions[0].needsYou, true, 'older duplicate replies cannot resolve a newer attention request');
+	assert.equal(mergedChronology.sessions[0].latestSeq >= targetRead.latestSeq, true);
+	assert.equal(chronology.conversation(chronologyOriginal.cardId).session.unread, 1, 'a unique unread reply survives merge even below the canonical read watermark');
+	const mergedUniqueUnread = chronology.conversation(chronologyOriginal.cardId).events.find((item) => item.id === timelineOldReply.id);
+	assert.ok(mergedUniqueUnread.seq <= targetRead.latestSeq, 'fixture places the duplicate unread event below the canonical read watermark');
+	const chronologyNewUser = event('timeline-new-user', 'user', 'Newer request.', '2026-10-26T09:04:00.000Z');
+	chronologySync(chronology, [nativeChronologySession([timelineSharedUser, timelineSharedReply, timelineOldReply, chronologyNewUser])]);
+	assert.equal(chronology.conversation(chronologyOriginal.cardId).session.needsYou, false, 'a later user request clears older attention');
+	assert.equal(chronology.conversation(chronologyOriginal.cardId).session.latestRequest, chronologyNewUser.text);
+	const chronologyLateReply = event('timeline-late-reply', 'reply', 'Late imported older reply.', '2026-10-26T09:02:00.000Z');
+	const afterLateReply = chronologySync(chronology, [nativeChronologySession([timelineSharedUser, timelineSharedReply, timelineOldReply, chronologyNewUser, chronologyLateReply])]);
+	assert.equal(afterLateReply.sessions[0].summary, 'Please choose this option.', 'late older replies do not regress the summary');
+	assert.equal(afterLateReply.sessions[0].needsYou, false, 'late older replies do not reopen resolved attention');
+	assert.equal(afterLateReply.sessions[0].latestRequest, chronologyNewUser.text);
+
 	const asked = work.ask({ id: first.cardId, requestId: 'ask-1', message: 'Give me a status.' });
 	assert.deepEqual(asked, { requestId: 'ask-1', status: 'queued' });
 	work = store();

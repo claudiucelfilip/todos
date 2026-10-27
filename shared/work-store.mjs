@@ -100,9 +100,32 @@ function eventFingerprint(event, includeNeedsYou = true) {
 function fingerprintMatchesEvent(fingerprint, event) {
 	return fingerprint === eventFingerprint(event) || fingerprint === eventFingerprint(event, false);
 }
-function updateAttention(card, event, seq) {
-	if (event.needsYou || event.kind === 'attention') card.latestAttentionSeq = Math.max(card.latestAttentionSeq, seq);
-	else if (event.kind === 'reply' && seq >= card.latestAttentionSeq) card.attentionResolvedSeq = Math.max(card.attentionResolvedSeq ?? 0, seq);
+function timelineRank(event) {
+	if (event.kind === 'user') return 0;
+	if (event.kind === 'note') return 1;
+	return 2;
+}
+function timelineMarker(event) {
+	return { at: event.at, tie: `${timelineRank(event)}:${event.id}`, id: event.id, seq: event.seq, text: event.text, kind: event.kind, needsYou: event.needsYou === true };
+}
+// Import sequence numbers do not establish transcript chronology.
+function compareTimeline(left, right) {
+	if (!left) return right ? -1 : 0;
+	if (!right) return 1;
+	const time = Date.parse(left.at) - Date.parse(right.at);
+	const sequence = (left.seq || 0) - (right.seq || 0);
+	return time || sequence || String(left.tie).localeCompare(String(right.tie));
+}
+function latestMarker(left, right) { return compareTimeline(left, right) >= 0 ? left : right; }
+function applyTimelineMarker(card, event) {
+	const marker = timelineMarker(event);
+	if (event.kind === 'user') card.latestUserMarker = card.latestUserMarker?.id === event.id ? marker : latestMarker(card.latestUserMarker, marker);
+	if (event.kind === 'reply' || event.kind === 'attention') card.latestReplyMarker = card.latestReplyMarker?.id === event.id ? marker : latestMarker(card.latestReplyMarker, marker);
+	card.latestRequest = card.latestUserMarker?.text ?? null;
+	card.summary = card.latestReplyMarker?.text.slice(0, 1_200) ?? null;
+	card.lastReplyAt = card.latestReplyMarker?.at ?? null;
+	if (card.latestUserMarker) card.latestUserSeq = card.latestUserMarker.seq;
+	if (card.latestReplyMarker) card.latestReplySeq = card.latestReplyMarker.seq;
 }
 
 function normalizeLinks(input) {
@@ -167,7 +190,8 @@ function sessionView(store, card, at = store.updatedAt) {
 	const connection = own(store.connections, card.bridgeId) ? store.connections[card.bridgeId] : null;
 	const bridgeUp = online(connection, at);
 	const effectiveState = !bridgeUp || !card.connected ? 'offline' : card.state;
-	const needsYou = effectiveState === 'blocked' || card.latestAttentionSeq > Math.max(card.latestUserSeq, card.attentionResolvedSeq ?? 0);
+	const needsYou = effectiveState === 'blocked' || Boolean(card.latestReplyMarker?.needsYou
+		&& compareTimeline(card.latestReplyMarker, card.latestUserMarker) > 0);
 	return {
 		cardId: card.cardId,
 		sourceId: card.sourceId,
@@ -208,7 +232,16 @@ function normalizeLoaded(data) {
 	}
 	data.mergedCards ||= {};
 	for (const card of Object.values(data.cards)) {
-		card.latestReplySeq ??= card.summary ? card.latestSeq : 0;
+		card.events ||= [];
+		card.latestUserMarker ??= card.events.filter((event) => event.kind === 'user').map(timelineMarker).reduce(latestMarker, null);
+		card.latestReplyMarker ??= card.events.filter((event) => event.kind === 'reply' || event.kind === 'attention').map(timelineMarker).reduce(latestMarker, null);
+		if (!card.latestUserMarker && card.latestRequest) card.latestUserMarker = { at: card.updatedAt, tie: '0:legacy-user', id: '', seq: card.latestUserSeq || 0, text: card.latestRequest, kind: 'user', needsYou: false };
+		if (!card.latestReplyMarker && card.summary) card.latestReplyMarker = { at: card.lastReplyAt || card.updatedAt, tie: '2:legacy-reply', id: '', seq: card.latestReplySeq || 0, text: card.summary, kind: 'reply', needsYou: (card.latestAttentionSeq || 0) > Math.max(card.latestUserSeq || 0, card.attentionResolvedSeq || 0) };
+		card.latestReplySeq ??= card.latestReplyMarker?.seq || 0;
+		card.latestUserSeq ??= card.latestUserMarker?.seq || 0;
+		card.latestRequest = card.latestUserMarker?.text ?? card.latestRequest ?? null;
+		card.summary = card.latestReplyMarker?.text.slice(0, 1_200) ?? card.summary ?? null;
+		card.lastReplyAt = card.latestReplyMarker?.at ?? card.lastReplyAt ?? null;
 		card.eventAliases ||= {};
 	}
 	return data;
@@ -265,8 +298,6 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 	}
 
 	function mergeCardHistory(target, duplicate) {
-		const oldLatestUserSeq = target.latestUserSeq;
-		const oldLatestReplySeq = target.latestReplySeq ?? 0;
 		const originalTargetEventIds = new Set(Object.keys(target.eventFingerprints));
 		const eventsById = new Map(target.events.map((event) => [event.id, event]));
 		const targetContent = new Map(target.events.map((event) => [eventFingerprint(event, false), event]));
@@ -315,19 +346,19 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 			const event = duplicate.events.find((item) => item.seq === seq);
 			const canonicalId = event && duplicateToTarget.get(event.id);
 			if (!event || !canonicalId || originalTargetEventIds.has(canonicalId)) continue;
-			if (seq > target.readThrough && !targetUnreadEventIds.has(canonicalId)) unread.add(seq);
+			if (!targetUnreadEventIds.has(canonicalId)) unread.add(seq);
 		}
 		target.unreadSeqs = [...unread].sort((a, b) => a - b);
 		target.latestSeq = Math.max(target.latestSeq, duplicate.latestSeq);
-		target.latestUserSeq = Math.max(target.latestUserSeq, duplicate.latestUserSeq);
+		target.latestUserMarker = latestMarker(target.latestUserMarker, duplicate.latestUserMarker);
+		target.latestReplyMarker = latestMarker(target.latestReplyMarker, duplicate.latestReplyMarker);
+		target.latestUserSeq = target.latestUserMarker?.seq ?? 0;
 		target.latestAttentionSeq = Math.max(target.latestAttentionSeq, duplicate.latestAttentionSeq);
 		target.attentionResolvedSeq = Math.max(target.attentionResolvedSeq ?? 0, duplicate.attentionResolvedSeq ?? 0);
-		target.latestReplySeq = Math.max(target.latestReplySeq ?? 0, duplicate.latestReplySeq ?? 0);
-		if (duplicate.latestUserSeq > oldLatestUserSeq && duplicate.latestRequest) target.latestRequest = duplicate.latestRequest;
-		if (duplicate.latestReplySeq > oldLatestReplySeq) {
-			target.summary = duplicate.summary;
-			target.lastReplyAt = duplicate.lastReplyAt;
-		}
+		target.latestReplySeq = target.latestReplyMarker?.seq ?? 0;
+		target.latestRequest = target.latestUserMarker?.text ?? null;
+		target.summary = target.latestReplyMarker?.text.slice(0, 1_200) ?? null;
+		target.lastReplyAt = target.latestReplyMarker?.at ?? null;
 		target.eventBaselineCaptured ||= duplicate.eventBaselineCaptured;
 	}
 
@@ -504,7 +535,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 							state: session.state, connected: session.connected, transcriptAvailable: session.transcriptAvailable, historyWindow: session.historyWindow ?? null,
 							askEnabled: session.askEnabled, askDisabledReason: session.askDisabledReason ?? null,
 							createdAt: at, updatedAt: at, latestSeq: 0, latestUserSeq: 0, latestAttentionSeq: 0, attentionResolvedSeq: 0, latestReplySeq: 0,
-							latestRequest: null, summary: null, lastReplyAt: null,
+							latestRequest: null, summary: null, lastReplyAt: null, latestUserMarker: null, latestReplyMarker: null,
 							eventBaselineCaptured: session.transcriptAvailable,
 							readThrough: 0, unreadSeqs: [], events: [], eventFingerprints: {}, eventAliases: {},
 						};
@@ -554,7 +585,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 							if (card.eventFingerprints[event.id] === eventFingerprint(event, false)) {
 								safeSet(card.eventFingerprints, event.id, fingerprint);
 								const stored = card.events.find((item) => item.id === event.id);
-								if (stored) { stored.needsYou = event.needsYou; updateAttention(card, event, stored.seq); }
+								if (stored) { stored.needsYou = event.needsYou; applyTimelineMarker(card, stored); }
 							}
 							else if (card.eventFingerprints[event.id] !== fingerprint) fail(409, 'event_conflict', 'An event id was reused for different content');
 							continue;
@@ -564,7 +595,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 							if (equivalent) {
 								if (known.size >= MAX_EVENT_IDS_PER_CARD) fail(503, 'capacity', 'Event deduplication history is full for this session');
 								equivalent.needsYou = event.needsYou;
-								updateAttention(card, event, equivalent.seq);
+								applyTimelineMarker(card, equivalent);
 								safeSet(card.eventFingerprints, equivalent.id, eventFingerprint(equivalent));
 								known.add(event.id);
 								safeSet(card.eventFingerprints, event.id, fingerprint);
@@ -578,10 +609,10 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 						safeSet(card.eventFingerprints, event.id, fingerprint);
 						card.events.push(stored);
 						card.latestSeq = stored.seq;
-						if (event.kind === 'user') { card.latestUserSeq = stored.seq; card.latestRequest = event.text; }
+						if (event.kind === 'user') card.latestUserSeq = stored.seq;
 						if (event.needsYou || event.kind === 'attention') card.latestAttentionSeq = stored.seq;
 						else if (event.kind === 'reply' && stored.seq > card.latestAttentionSeq) card.attentionResolvedSeq = stored.seq;
-						if (event.kind === 'reply' || event.kind === 'attention') { card.summary = event.text.slice(0, 1_200); card.lastReplyAt = event.at; card.latestReplySeq = stored.seq; }
+						applyTimelineMarker(card, stored);
 						if (!isBaseline && ['reply', 'attention'].includes(event.kind)) card.unreadSeqs.push(stored.seq);
 						additions.push({ cardId: card.cardId, event: publicEvent(stored) });
 					}
