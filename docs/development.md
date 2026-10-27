@@ -491,6 +491,9 @@ transcript history. For an existing offline card whose transcript was missed, th
 bridge can recover up to 40 recent user messages and final replies from the local
 transcript after verifying its session ID. Recovery keeps the card offline and does
 not make follow-up available until the session reconnects.
+For a pre-hook card without a recorded session ID, first verify its source ID and
+the matching local transcript, then link them with
+`node scripts/herdr-bridge.mjs --link-history <source-id> <session-id>`.
 
 Working sessions are placed in **In progress**; other new sessions start in
 **Following**. Move cards manually among **To do**, **In progress**, **Following**,

@@ -429,7 +429,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 		bridgeHistoryTargets(bridgeId) {
 			const id = normalizeBridgeId(bridgeId);
 			return Object.values(data.cards)
-				.filter((card) => card.bridgeId === id && !card.transcriptAvailable && card.identity.sessionId)
+				.filter((card) => card.bridgeId === id && !card.transcriptAvailable)
 				.map((card) => ({
 					sourceId: card.sourceId, identity: clone(card.identity),
 					workspaceId: card.workspaceId, workspace: card.workspace,

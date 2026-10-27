@@ -36,6 +36,7 @@ function emptyState() {
 		serverSession: null,
 		hookSessions: {},
 		transcripts: {},
+		historyLinks: {},
 		journal: {},
 		notificationEventIds: [],
 		bootstrapComplete: false,
@@ -49,6 +50,7 @@ async function readState() {
 		parsed.machine = process.env.HERDR_WORK_MACHINE || parsed.machine || 'Local';
 		parsed.hookSessions ||= {};
 		parsed.transcripts ||= {};
+		parsed.historyLinks ||= {};
 		parsed.journal ||= {};
 		parsed.notificationEventIds ||= [];
 		return parsed;
@@ -451,9 +453,10 @@ export async function recoverOfflineHistory(targets, { state, activeSources = ne
 	for (const target of targets) {
 		if (recovered.length >= 4) break;
 		const { sourceId, identity, agent } = target;
+		const sessionId = identity?.sessionId || state.historyLinks?.[sourceId];
 		if (activeSources.has(sourceId) || !SUPPORTED_TRANSCRIPT_AGENTS.has(agent) ||
-			!safeSessionId(identity?.sessionId) || identity.agent !== agent) continue;
-		const file = await findTranscript(agent, identity.sessionId);
+			!safeSessionId(sessionId) || identity.agent !== agent) continue;
+		const file = await findTranscript(agent, sessionId);
 		if (!file) continue;
 		const info = await stat(file);
 		const start = Math.max(0, info.size - MAX_HISTORY_SCAN_BYTES);
@@ -884,8 +887,38 @@ export async function runOnce({
 	return { bridgeId: state.bridgeId, sessions: inventory.length };
 }
 
+export async function linkOfflineHistory(sourceId, sessionId, { request = apiRequest, base, token } = {}) {
+	if (!safeSessionId(sessionId) || typeof sourceId !== 'string' || !sourceId || sourceId.length > 200) {
+		throw new Error('A valid source ID and session ID are required');
+	}
+	const state = await readState();
+	const resolvedBase = base || baseUrl();
+	const resolvedToken = token || await requireToken();
+	const result = await request(`/kanban/work/bridge/history-targets?bridgeId=${encodeURIComponent(state.bridgeId)}`, {
+		base: resolvedBase, token: resolvedToken,
+	});
+	const target = result.sessions?.find((item) => item.sourceId === sourceId);
+	if (!target || target.identity?.sessionId || !SUPPORTED_TRANSCRIPT_AGENTS.has(target.agent)) {
+		throw new Error('This card is not an eligible offline history target');
+	}
+	const transcript = target.agent === 'claude' ? await findClaudeTranscript(sessionId) : await exactTranscriptSearch(target.agent, sessionId);
+	if (!transcript) throw new Error('No local transcript has that exact session identity');
+	await withStateLock(async (current) => {
+		if (current.bridgeId !== state.bridgeId) throw new Error('Bridge identity changed');
+		current.historyLinks[sourceId] = sessionId;
+	});
+	return { linked: true, sourceId, sessionId };
+}
+
 async function run() {
-	const args = new Set(process.argv.slice(2));
+	const argv = process.argv.slice(2);
+	const args = new Set(argv);
+	if (args.has('--link-history')) {
+		const index = argv.indexOf('--link-history');
+		if (argv.length !== 3 || index !== 0) throw new Error('Usage: --link-history <source-id> <session-id>');
+		process.stdout.write(`${JSON.stringify(await linkOfflineHistory(argv[1], argv[2]))}\n`);
+		return;
+	}
 	if (args.has('--hook')) {
 		const result = await registerHookFromStdin();
 		process.stdout.write(`${JSON.stringify(result)}\n`);

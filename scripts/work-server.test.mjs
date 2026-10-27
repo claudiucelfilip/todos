@@ -141,12 +141,13 @@ test('Work API owns a private room and preserves routing, read-through and norma
   const malformed = await fetch(server.base + '/kanban/work/ask', { method: 'POST', headers: { cookie: memberCookie, 'Content-Type': 'application/json' }, body: '{broken' });
   assert.equal(malformed.status, 400);
   session.transcriptAvailable = false;
+  session.identity = { paneId: 'w1:p1', terminalId: 'term-1', agent: 'codex' };
   session.events = [];
   await sync(syncBody);
   const history = await bridge('history-targets?bridgeId=local');
   assert.equal(history.status, 200);
   assert.deepEqual(history.data.sessions.map(item => item.sourceId), [session.sourceId]);
-  assert.equal(history.data.sessions[0].identity.sessionId, 'discussion-1');
+  assert.equal(history.data.sessions[0].identity.sessionId, undefined);
   assert.equal((await call('/kanban/work/bridge/history-targets?bridgeId=local', { cookie: memberCookie })).status, 403);
   session.transcriptAvailable = true;
   session.connected = false;

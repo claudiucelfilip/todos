@@ -56,6 +56,10 @@ test('recovers recent local history for a known offline session without a Herdr 
 	assert.deepEqual(recovered[0].events.map((event) => event.text), ['Discuss tracking projects in Todos.', 'Use a Work room with connected cards.']);
 	assert.deepEqual(await recoverOfflineHistory([{ ...target, agent: 'pi' }], { state, findTranscript: async () => file }), []);
 	assert.deepEqual(await recoverOfflineHistory([target], { state, activeSources: new Set(['trusted-source']), findTranscript: async () => file }), []);
+	const older = { ...target, identity: { ...identity, sessionId: undefined } };
+	assert.deepEqual(await recoverOfflineHistory([older], { state, findTranscript: async () => file }), []);
+	state.historyLinks = { 'trusted-source': 'trusted-session' };
+	assert.equal((await recoverOfflineHistory([older], { state, findTranscript: async (agent, id) => id === 'trusted-session' ? file : null })).length, 1);
 });
 
 function fixtureContext(identity, state = 'idle') {
