@@ -25,11 +25,11 @@ function textFromContent(content, allowedTypes = new Set(['text', 'output_text']
 }
 
 function cleanText(text) {
-	return text.replace(/\u0000/g, '').trim().slice(0, MAX_EVENT_TEXT);
+	return text.replace(/\u0000/g, '').replace(/<image\b[^>]*>\s*(?:<\/image>)?/gi, '[image]').trim().slice(0, MAX_EVENT_TEXT);
 }
 
 function hasSyntheticMarkers(text) {
-	return /^(?:<system-reminder>|<environment_context>|<task-notification>|<command-name>|<local-command-caveat>|<available-deferred-tools>|\[\[?system\b|\[\[?compaction\b)/i.test(text.trim());
+	return /^(?:# AGENTS\.md instructions\b|<system-reminder>|<environment_context>|<task-notification>|<command-name>|<local-command-caveat>|<available-deferred-tools>|\[\[?system\b|\[\[?compaction\b)/i.test(text.trim());
 }
 
 export function extractLinks(text) {

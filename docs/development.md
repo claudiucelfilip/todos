@@ -487,7 +487,10 @@ already-running Codex process may need a new trusted session before it loads the
 Pi registers at session start and after each turn. Claude needs no hook. The bridge
 reads recent user messages and final assistant replies from Claude, Codex, and Pi
 transcripts; tool output and reasoning are not shown, and it does not import full
-transcript history.
+transcript history. For an existing offline card whose transcript was missed, the
+bridge can recover up to 40 recent user messages and final replies from the local
+transcript after verifying its session ID. Recovery keeps the card offline and does
+not make follow-up available until the session reconnects.
 
 Working sessions are placed in **In progress**; other new sessions start in
 **Following**. Move cards manually among **To do**, **In progress**, **Following**,

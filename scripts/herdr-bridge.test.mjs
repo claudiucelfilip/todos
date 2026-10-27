@@ -9,6 +9,7 @@ import {
 	findAgentProcess,
 	handleCommand,
 	pollCommands,
+	recoverOfflineHistory,
 	reconcileInterruptedCommands,
 	runOnce,
 	sameIdentity,
@@ -36,6 +37,27 @@ function codexRecord(ordinal, id, role, text, timestamp = fallbackTime) {
 	});
 }
 
+test('recovers recent local history for a known offline session without a Herdr pane', async t => {
+	const dir = await mkdtemp(path.join(os.tmpdir(), 'todos-work-history-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const file = path.join(dir, 'transcript.jsonl');
+	await writeFile(file, [
+		codexRecord(1, 'user-1', 'user', 'Discuss tracking projects in Todos.'),
+		codexRecord(2, 'reply-1', 'assistant', 'Use a Work room with connected cards.'),
+		...Array.from({ length: 2500 }, (_, index) => JSON.stringify({ type: 'event_msg', ordinal: index + 3, payload: { text: 'unrelated output'.repeat(5) } })),
+	].join('\n') + '\n');
+	const identity = { sessionId: 'trusted-session', agent: 'codex', paneId: 'w1:p1', terminalId: 'terminal-1' };
+	const target = { sourceId: 'trusted-source', identity, agent: 'codex', workspace: 'Local', tab: 'todos', title: 'Tracking projects' };
+	const state = { transcripts: {} };
+	const recovered = await recoverOfflineHistory([target], { state, findTranscript: async () => file });
+	assert.equal(recovered.length, 1);
+	assert.equal(recovered[0].connected, false);
+	assert.equal(recovered[0].askEnabled, false);
+	assert.deepEqual(recovered[0].events.map((event) => event.text), ['Discuss tracking projects in Todos.', 'Use a Work room with connected cards.']);
+	assert.deepEqual(await recoverOfflineHistory([{ ...target, agent: 'pi' }], { state, findTranscript: async () => file }), []);
+	assert.deepEqual(await recoverOfflineHistory([target], { state, activeSources: new Set(['trusted-source']), findTranscript: async () => file }), []);
+});
+
 function fixtureContext(identity, state = 'idle') {
 	return {
 		serverSession: 'stable-herdr-server-session',
@@ -61,6 +83,7 @@ function inMemoryWorkRequest(work) {
 		const body = options.body || {};
 		if (url.pathname.endsWith('/bridge/sync')) return { ok: true, ...work.sync(body) };
 		if (url.pathname.endsWith('/bridge/commands')) return work.commands(url.searchParams.get('bridgeId'));
+		if (url.pathname.endsWith('/bridge/history-targets')) return { sessions: work.bridgeHistoryTargets(url.searchParams.get('bridgeId')) };
 		if (url.pathname.endsWith('/bridge/claim')) return work.claim(body);
 		if (url.pathname.endsWith('/bridge/result')) return work.result(body);
 		throw new Error(`Unexpected fake Work API route: ${url.pathname}`);
@@ -147,6 +170,8 @@ test('Codex parser accepts final output and user text, excluding reasoning and t
 	}, { sourceId: 's', fallbackTime });
 	assert.equal(final.text, 'Finished.');
 	assert.equal(user.text, 'User prompt.\nAdditional prompt context.');
+	assert.equal(parseCodexRecord(JSON.parse(codexRecord(6, 'rules', 'user', '# AGENTS.md instructions\nPrivate setup details')), { sourceId: 's' }), null);
+	assert.equal(parseCodexRecord(JSON.parse(codexRecord(7, 'image', 'user', '<image name=[Image #1] path="/private/screenshot.png"> </image> Fix the menu.')), { sourceId: 's' }).text, '[image] Fix the menu.');
 	assert.equal(parseCodexRecord({ type: 'response_item', payload: { type: 'message', id: 'legacy', role: 'assistant', phase: 'final', content: [{ type: 'output_text', text: 'Legacy final.' }] } }, { sourceId: 's' }).text, 'Legacy final.');
 	assert.equal(parseCodexRecord({ type: 'response_item', payload: { type: 'reasoning', summary: 'secret' } }, { sourceId: 's' }), null);
 	assert.equal(parseCodexRecord({ type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: 'progress' }] } }, { sourceId: 's' }), null);

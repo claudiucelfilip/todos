@@ -537,6 +537,7 @@ async function workRoute(req, url, json) {
       if (p === '/kanban/work') return json(workStore.overview());
       if (p === '/kanban/work/conversation') return json(workStore.conversation(url.searchParams.get('id')));
       if (p === '/kanban/work/bridge/commands') return json(workStore.commands(url.searchParams.get('bridgeId')));
+      if (p === '/kanban/work/bridge/history-targets') return json({ sessions: workStore.bridgeHistoryTargets(url.searchParams.get('bridgeId')) });
       return json({ error: 'not_found' }, 404);
     }
     if (req.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);

@@ -426,6 +426,17 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 			return { enabled: true, bridgeOnline: connections.length > 0, connections, sessions: Object.values(data.cards).map((card) => sessionView(data, card, at)) };
 		},
 
+		bridgeHistoryTargets(bridgeId) {
+			const id = normalizeBridgeId(bridgeId);
+			return Object.values(data.cards)
+				.filter((card) => card.bridgeId === id && !card.transcriptAvailable && card.identity.sessionId)
+				.map((card) => ({
+					sourceId: card.sourceId, identity: clone(card.identity),
+					workspaceId: card.workspaceId, workspace: card.workspace,
+					tabId: card.tabId, tab: card.tab, title: card.title, agent: card.agent,
+				}));
+		},
+
 		conversation(cardId) {
 			const card = getCard(cardId);
 			return {

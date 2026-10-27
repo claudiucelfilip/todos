@@ -17,6 +17,8 @@ const MAX_BYTES_PER_TRANSCRIPT_CYCLE = 128 * 1024;
 const LOOP_INTERVAL_MS = 3000;
 const SUPPORTED_TRANSCRIPT_AGENTS = new Set(['claude', 'codex', 'pi']);
 const MAX_TRANSCRIPT_PATHS_PER_SESSION = 8;
+const MAX_HISTORY_SCAN_BYTES = 32 * 1024 * 1024;
+const MAX_HISTORY_EVENTS = 40;
 
 function nowIso() {
 	return new Date().toISOString();
@@ -443,6 +445,44 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 	return inventory;
 }
 
+export async function recoverOfflineHistory(targets, { state, activeSources = new Set(), findTranscript = async (agent, sessionId) =>
+	agent === 'claude' ? findClaudeTranscript(sessionId) : exactTranscriptSearch(agent, sessionId) } = {}) {
+	const recovered = [];
+	for (const target of targets) {
+		if (recovered.length >= 4) break;
+		const { sourceId, identity, agent } = target;
+		if (activeSources.has(sourceId) || !SUPPORTED_TRANSCRIPT_AGENTS.has(agent) ||
+			!safeSessionId(identity?.sessionId) || identity.agent !== agent) continue;
+		const file = await findTranscript(agent, identity.sessionId);
+		if (!file) continue;
+		const info = await stat(file);
+		const start = Math.max(0, info.size - MAX_HISTORY_SCAN_BYTES);
+		let cursor = { offset: start, lineStart: start, partialLine: '', discardingLine: start > 0 };
+		let pendingAssistant = null;
+		let events = [];
+		do {
+			const delta = await collectTranscriptEvents(agent, file, {
+				sourceId, previousState: cursor, pendingAssistant,
+				maxBytes: MAX_BYTES_PER_TRANSCRIPT_CYCLE, settled: false,
+			});
+			events = [...events, ...delta.events.filter((event) => event.kind !== 'note')].slice(-MAX_HISTORY_EVENTS);
+			cursor = { offset: delta.offset, partialLine: delta.partialLine, lineStart: delta.lineStart, discardingLine: delta.discardingLine };
+			pendingAssistant = delta.pendingAssistant;
+			if (!delta.hasMore) break;
+		} while (cursor.offset > start && cursor.offset < info.size);
+		if (pendingAssistant) events = [...events, pendingAssistant].slice(-MAX_HISTORY_EVENTS);
+		state.transcripts[sourceId] = { files: { [file]: cursor }, eventIds: events.map((event) => event.id) };
+		recovered.push({
+			sourceId, identity, workspaceId: target.workspaceId, workspace: target.workspace,
+			tabId: target.tabId, tab: target.tab, title: target.title, agent,
+			state: 'offline', connected: false, transcriptAvailable: true,
+			askEnabled: false, askDisabledReason: 'Reconnect this session before sending a request.',
+			historyWindow: 'recent', events,
+		});
+	}
+	return recovered;
+}
+
 async function showReplyNotification(session, notificationCommand = herdr) {
 	const title = `Todos · ${session.agent} · ${session.workspace} / ${session.tab}`.slice(0, 160);
 	const body = String(session.title || 'New reply').slice(0, 140);
@@ -817,6 +857,8 @@ export async function runOnce({
 	}
 	const token = suppliedToken || await requireToken();
 	const base = suppliedBase || baseUrl();
+	const history = await request(`/kanban/work/bridge/history-targets?bridgeId=${encodeURIComponent(state.bridgeId)}`, { token, base });
+	inventory.push(...await recoverOfflineHistory(history.sessions || [], { state, activeSources: new Set(inventory.map((session) => session.sourceId)) }));
 	const syncResult = await syncInventory(inventory, { state, context, base, token, request });
 	await persistStateChanges(state);
 	if (wasBootstrapped && process.env.HERDR_WORK_NOTIFY === '1') {
