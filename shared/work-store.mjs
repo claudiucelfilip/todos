@@ -769,9 +769,11 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 						const fingerprint = eventFingerprint(event);
 						if (known.has(event.id)) {
 							const stored = card.events.find((item) => item.id === event.id);
-							if (stored && sameEventContent(stored, event) && fingerprintMatchesEvent(card.eventFingerprints[event.id], stored)) {
-								safeSet(card.eventFingerprints, event.id, fingerprint);
+							const storedFingerprintValid = stored && sameEventContent(stored, event)
+								&& (fingerprintMatchesEvent(card.eventFingerprints[event.id], stored) || fingerprintMatchesEvent(card.eventFingerprints[event.id], event));
+							if (storedFingerprintValid) {
 								stored.needsYou = event.needsYou;
+								safeSet(card.eventFingerprints, event.id, eventFingerprint(stored));
 								applyTimelineMarker(card, stored);
 							}
 							else if (stored || card.eventFingerprints[event.id] !== fingerprint) fail(409, 'event_conflict', 'An event id was reused for different content');

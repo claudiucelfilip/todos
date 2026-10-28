@@ -179,7 +179,7 @@ function ActivitySummaryPopup({
       </section>}
 
       {(count > 0 || hasMore) && <section className="activity-summary-feed"><h3>Captured activity <span>{count}{truncated || hasMore ? '+' : ''}</span></h3>
-        <ul>{rows.map((item) => <li key={item.id}>
+        <ul>{[...rows].sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || b.cursor - a.cursor).map((item) => <li key={item.id}>
           <div className="activity-summary-row-head"><strong>{item.title || 'Activity'}</strong><time dateTime={item.at}>{dateLabel(item.at)}</time></div>
           {item.description && <p className="activity-summary-description">{item.description}</p>}
           {(item.summary || item.text) && <p className="activity-summary-text">{excerpt(item.summary || item.text)}</p>}

@@ -675,10 +675,8 @@ async function apiRequest(route, { method = 'GET', body, token, base } = {}) {
 		try { value = JSON.parse(text); } catch { throw new Error(`Work API returned invalid JSON (${response.status})`); }
 	}
 	if (!response.ok) {
-		const code = typeof value.error?.code === 'string' ? value.error.code.slice(0, 80) : '';
-		const message = typeof value.error?.message === 'string' ? value.error.message.slice(0, 240) : '';
-		const detail = [code, message].filter(Boolean).join(': ');
-		throw new Error(`Work API ${method} ${url.pathname} failed (${response.status})${detail ? `: ${detail}` : ''}`);
+		const code = typeof value.code === 'string' && /^[a-z_]{1,80}$/.test(value.code) ? `: ${value.code}` : '';
+		throw new Error(`Work API ${method} ${url.pathname} failed (${response.status})${code}`);
 	}
 	return value;
 }

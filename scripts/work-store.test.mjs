@@ -108,13 +108,27 @@ try {
 	expectWorkError(() => sync(work, 'bridge-a', [session('source-1', [event('r2', 'reply', 'changed content')])]), 409, 'event_conflict');
 	assert.equal(work.conversation(first.cardId).events.length, 7, 'a rejected sync does not partially mutate stored state');
 
-	const imageCompatibility = createWorkStore({ file: path.join(dir, 'legacy-image-compatibility.json'), now: () => now });
+	const imageCompatibilityFile = path.join(dir, 'legacy-image-compatibility.json');
+	const imageStore = () => createWorkStore({ file: imageCompatibilityFile, now: () => now });
+	let imageCompatibility = imageStore();
 	const legacyImageEvent = event('legacy-image', 'user', '<image name="fixture.png">\n</image>\nPlease review this screenshot.', now.toISOString());
 	const cleanImageEvent = event('legacy-image', 'user', '[image]\nPlease review this screenshot.', now.toISOString());
 	const imageBaseline = sync(imageCompatibility, 'image-bridge', [session('image-source', [legacyImageEvent])]).sessions[0];
 	const imageReplay = sync(imageCompatibility, 'image-bridge', [session('image-source', [cleanImageEvent])]);
 	assert.equal(imageReplay.eventsAdded.length, 0, 'legacy image markup and its new placeholder normalize as the same transcript event');
 	assert.equal(imageCompatibility.conversation(imageBaseline.cardId).events[0].text, legacyImageEvent.text, 'image compatibility preserves the stored transcript text');
+	assert.equal(sync(imageCompatibility, 'image-bridge', [session('image-source', [cleanImageEvent])]).eventsAdded.length, 0, 'repeated normalized syncs keep a fingerprint compatible with preserved history');
+	imageCompatibility = imageStore();
+	assert.equal(sync(imageCompatibility, 'image-bridge', [session('image-source', [cleanImageEvent])]).eventsAdded.length, 0, 'normalized image replay remains deduplicated after restart');
+	const deployedMismatch = JSON.parse(fs.readFileSync(imageCompatibilityFile, 'utf8'));
+	deployedMismatch.cards[imageBaseline.cardId].eventFingerprints['legacy-image'] = createHash('sha256').update(JSON.stringify({
+		kind: 'user', needsYou: false, text: cleanImageEvent.text, at: cleanImageEvent.at, links: [],
+	})).digest('hex');
+	fs.writeFileSync(imageCompatibilityFile, JSON.stringify(deployedMismatch));
+	imageCompatibility = imageStore();
+	assert.equal(sync(imageCompatibility, 'image-bridge', [session('image-source', [cleanImageEvent])]).eventsAdded.length, 0, 'deployed normalized fingerprints are repaired only when they match an equivalent incoming event');
+	imageCompatibility = imageStore();
+	assert.equal(sync(imageCompatibility, 'image-bridge', [session('image-source', [cleanImageEvent])]).eventsAdded.length, 0, 'repaired fingerprints remain stable after another restart');
 	expectWorkError(() => sync(imageCompatibility, 'image-bridge', [session('image-source', [event('legacy-image', 'user', '<image name="fixture.png">changed content</image>\nPlease review this screenshot.', now.toISOString())])]), 409, 'event_conflict');
 
 	const identityStoreFile = path.join(dir, 'identity-promotion.json');
