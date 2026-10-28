@@ -157,6 +157,15 @@ export default function WorkActivity() {
     setActionError('');
   };
 
+  const reviewEarlier = () => {
+    if (!reviewReady || reviewedThrough === 0 || scopeRef.current !== scopeKey) return;
+    try { localStorage.setItem(storageKey, '0'); }
+    catch { setActionError('Could not reopen earlier activity. Your review point was not changed.'); return; }
+    setReview({ scope: scopeKey, cursor: 0, ready: true });
+    setFeedState(null); setResultState(null); setLoading(true);
+    setFeedError(null); setActionError('');
+  };
+
   const loadMore = async (through: number, since: number) => {
     if (!feed || through > feed.cursor || since < reviewedThrough || since >= through) throw new Error('This activity snapshot is no longer available. Refresh and try again.');
     const query = new URLSearchParams({ since: String(since), through: String(through), limit: '500' });
@@ -183,5 +192,6 @@ export default function WorkActivity() {
     onCatchUp={(ai, through) => void catchUp(ai, through)}
     onLoadMore={loadMore}
     onMarkReviewed={markReviewed}
+    onReviewEarlier={reviewEarlier}
   />;
 }

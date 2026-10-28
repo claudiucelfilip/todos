@@ -114,9 +114,16 @@ function eventFingerprint(event, includeNeedsYou = true) {
 }
 function sameEventContent(left, right) {
 	const normalizeLegacyImage = (value) => value.replace(/<image(?:\s+[^>]*)?>\s*<\/image>/gi, '[image]');
+	const isTranscriptGap = (event) => /^transcript-gap:[0-9a-f]{64}$/.test(event.id)
+		&& event.kind === 'note'
+		&& event.text === 'A transcript line exceeded the local size limit and was skipped.'
+		&& event.needsYou !== true
+		&& (!event.links || event.links.length === 0);
+	const sameSyntheticGap = left.id === right.id && isTranscriptGap(left) && isTranscriptGap(right);
 	return left.kind === right.kind && left.at === right.at
 		&& normalizeLegacyImage(left.text) === normalizeLegacyImage(right.text)
-		&& JSON.stringify(left.links || []) === JSON.stringify(right.links || []);
+		&& JSON.stringify(left.links || []) === JSON.stringify(right.links || [])
+		|| sameSyntheticGap;
 }
 function fingerprintMatchesEvent(fingerprint, event) {
 	return fingerprint === eventFingerprint(event) || fingerprint === eventFingerprint(event, false);

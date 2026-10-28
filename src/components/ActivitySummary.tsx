@@ -54,6 +54,7 @@ interface Props {
   onCatchUp(ai: boolean, through: number): void;
   onLoadMore(through: number, since: number): Promise<{ items: ActivitySummaryItem[]; hasMore: boolean }>;
   onMarkReviewed(through: number): void;
+  onReviewEarlier?(): void;
 }
 
 const validLink = (value: string) => {
@@ -63,7 +64,7 @@ const validLink = (value: string) => {
 const dateLabel = (value: string) => new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 const excerpt = (value?: string) => (value || '').replace(/\s+/g, ' ').trim();
 
-export default function ActivitySummary({ count, loading, error, items, since, through, truncated, cursorAhead, onResetReviewPoint, sourceJournalGap, hasMore, busy, result, onCatchUp, onLoadMore, onMarkReviewed }: Props) {
+export default function ActivitySummary({ count, loading, error, items, since, through, truncated, cursorAhead, onResetReviewPoint, sourceJournalGap, hasMore, busy, result, onCatchUp, onLoadMore, onMarkReviewed, onReviewEarlier }: Props) {
   const [open, setOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<{ count: number; items: ActivitySummaryItem[]; since: number; through: number; truncated?: boolean; hasMore?: boolean; sourceJournalGap?: SourceJournalGap | null } | null>(null);
   const presence = useDropdownPresence(open);
@@ -87,7 +88,7 @@ export default function ActivitySummary({ count, loading, error, items, since, t
     </button>
     {presence.mounted && createPortal(<ActivitySummaryPopup
       count={snapshot?.count ?? count} loading={loading} error={error} cursorAhead={cursorAhead} onResetReviewPoint={onResetReviewPoint} sourceJournalGap={snapshot ? snapshot.sourceJournalGap : sourceJournalGap} items={snapshot?.items ?? items} since={snapshot?.since ?? since} through={snapshot?.through ?? through} truncated={snapshot?.truncated ?? truncated} hasMore={snapshot?.hasMore ?? hasMore}
-      busy={busy} result={result} onCatchUp={onCatchUp} onMarkReviewed={onMarkReviewed}
+      busy={busy} result={result} onCatchUp={onCatchUp} onMarkReviewed={onMarkReviewed} onReviewEarlier={onReviewEarlier}
       onLoadMore={onLoadMore}
       onPageLoaded={onPageLoaded}
       onClose={close} closing={presence.closing} trigger={trigger}
@@ -96,7 +97,7 @@ export default function ActivitySummary({ count, loading, error, items, since, t
 }
 
 function ActivitySummaryPopup({
-  count, loading, error, cursorAhead, onResetReviewPoint, sourceJournalGap, items, since, through, truncated, hasMore, busy, result, onCatchUp, onLoadMore, onPageLoaded, onMarkReviewed, onClose, closing, trigger,
+  count, loading, error, cursorAhead, onResetReviewPoint, sourceJournalGap, items, since, through, truncated, hasMore, busy, result, onCatchUp, onLoadMore, onPageLoaded, onMarkReviewed, onReviewEarlier, onClose, closing, trigger,
 }: Props & { onClose(): void; onPageLoaded(through: number, items: ActivitySummaryItem[], hasMore: boolean): void; closing: boolean; trigger: React.RefObject<HTMLButtonElement> }) {
   const popup = useRef<HTMLDivElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -193,7 +194,10 @@ function ActivitySummaryPopup({
     </div>
     <footer className="activity-summary-foot">
       <span>{count ? 'Replies remain unread until opened.' : 'Nothing new to review'}</span>
-      <button type="button" disabled={!canReview || loading || busy} onClick={() => onMarkReviewed(through)}>Mark reviewed</button>
+      <div className="activity-summary-review-actions">
+        {since > 0 && onReviewEarlier && <button type="button" disabled={loading || busy} onClick={onReviewEarlier}>Review earlier activity</button>}
+        <button type="button" disabled={!canReview || loading || busy} onClick={() => onMarkReviewed(through)}>Mark reviewed</button>
+      </div>
     </footer>
   </section>;
 }

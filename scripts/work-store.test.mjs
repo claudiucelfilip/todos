@@ -131,6 +131,22 @@ try {
 	assert.equal(sync(imageCompatibility, 'image-bridge', [session('image-source', [cleanImageEvent])]).eventsAdded.length, 0, 'repaired fingerprints remain stable after another restart');
 	expectWorkError(() => sync(imageCompatibility, 'image-bridge', [session('image-source', [event('legacy-image', 'user', '<image name="fixture.png">changed content</image>\nPlease review this screenshot.', now.toISOString())])]), 409, 'event_conflict');
 
+	const transcriptGapFile = path.join(dir, 'transcript-gap-replay.json');
+	const transcriptGapStore = () => createWorkStore({ file: transcriptGapFile, now: () => now });
+	const gapId = `transcript-gap:${'a'.repeat(64)}`;
+	const gapEvent = (at, text = 'A transcript line exceeded the local size limit and was skipped.') => event(gapId, 'note', text, at);
+	let gapWork = transcriptGapStore();
+	const firstGapAt = now.toISOString();
+	const laterGapAt = new Date(now.getTime() + 1000).toISOString();
+	const regularNote = event('regular-note', 'note', 'Ordinary note', firstGapAt);
+	const gapBaseline = sync(gapWork, 'gap-bridge', [session('gap-source', [gapEvent(firstGapAt), regularNote])]).sessions[0];
+	assert.equal(sync(gapWork, 'gap-bridge', [session('gap-source', [gapEvent(laterGapAt)])]).eventsAdded.length, 0, 'synthetic transcript gaps dedupe when replay time changes');
+	assert.equal(gapWork.conversation(gapBaseline.cardId).events[0].at, firstGapAt, 'gap replay preserves its original timestamp');
+	gapWork = transcriptGapStore();
+	assert.equal(sync(gapWork, 'gap-bridge', [session('gap-source', [gapEvent(new Date(now.getTime() + 2000).toISOString())])]).eventsAdded.length, 0, 'synthetic gap replay remains deduplicated after restart');
+	expectWorkError(() => sync(gapWork, 'gap-bridge', [session('gap-source', [gapEvent(new Date(now.getTime() + 3000).toISOString(), 'A transcript line exceeded the local size limit and different content was skipped.')])]), 409, 'event_conflict');
+	expectWorkError(() => sync(gapWork, 'gap-bridge', [session('gap-source', [event('regular-note', 'note', 'Ordinary note', laterGapAt)])]), 409, 'event_conflict');
+
 	const identityStoreFile = path.join(dir, 'identity-promotion.json');
 	const identityStore = () => createWorkStore({ file: identityStoreFile, now: () => now });
 	const identitySync = (target, sourceId, identity, events = []) => target.sync({
