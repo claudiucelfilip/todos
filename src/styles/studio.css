@@ -400,9 +400,7 @@ html, body, :root .app { background: var(--variant-canvas) !important; }
 :root .app :is(.dt-panel,.dt-sheet) .dt-content { width:100%; max-width:none; margin:0; padding:0; display:flex; flex-direction:column; gap:20px; background:transparent; animation:none; transition:none; }
 :root .app :is(.dt-panel,.dt-sheet) .dt-content > .dt-top { height:auto; min-height:36px; padding:0; margin:0; background:transparent; }
 :root .app.desktop .dt-panel:has(.work-panel) .dt-top {
-  position:sticky; top:0; z-index:2;
-  background:var(--glass-tint);
-  box-shadow:0 -28px 0 28px var(--glass-tint);
+  padding-bottom:16px;
 }
 :root .app :is(.dt-panel,.dt-sheet) .dt-top .ring6-btn { margin-left:0; }
 :root .app.desktop .dt-panel .dt-content > .dt-top { transform:translateY(4px); }
