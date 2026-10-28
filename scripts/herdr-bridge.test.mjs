@@ -12,6 +12,7 @@ import {
 	handleCommand,
 	pollCommands,
 	recoverOfflineHistory,
+	reconnectCurrentFallbacks,
 	reconcileInterruptedCommands,
 	runOnce,
 	sameIdentity,
@@ -266,6 +267,20 @@ test('source IDs persist across server restarts and differ between Herdr servers
 	assert.equal(sourceIdFor('bridge', 'server-a', pane), sourceIdFor('bridge', 'server-a', pane));
 	assert.notEqual(sourceIdFor('bridge', 'server-a', pane), sourceIdFor('bridge', 'server-b', pane));
 	assert.notEqual(sourceIdFor('bridge', 'server-a', pane), sourceIdFor('bridge', 'server-a', { ...pane, agent_session: { value: 'session-2' } }));
+});
+
+test('reconnects a native session to the fallback card from its exact process', () => {
+	const identity = { terminalId: 'term-1', processId: '123', sessionId: 'session-1', agent: 'codex' };
+	const sessions = [{ sourceId: 'native', agent: 'codex', identity }];
+	const fallback = { sourceId: 'fallback', agent: 'codex', identity: { terminalId: 'term-1', processId: '123', agent: 'codex' } };
+	reconnectCurrentFallbacks(sessions, [
+		{ ...fallback, sourceId: 'old-process', identity: { ...fallback.identity, processId: '122' } },
+		fallback,
+	]);
+	assert.equal(sessions[0].reconnectFromSourceId, 'fallback');
+	const ambiguous = [{ sourceId: 'native', agent: 'codex', identity }];
+	reconnectCurrentFallbacks(ambiguous, [fallback, { ...fallback, sourceId: 'other-fallback' }]);
+	assert.equal(ambiguous[0].reconnectFromSourceId, undefined);
 });
 
 test('Pi foreground identity checks both process name and argv0', () => {

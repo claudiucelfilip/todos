@@ -539,6 +539,17 @@ export async function recoverOfflineHistory(targets, { state, activeSources = ne
 	return recovered;
 }
 
+export function reconnectCurrentFallbacks(inventory, targets) {
+	for (const session of inventory) {
+		if (!session.identity?.sessionId || session.reconnectFromSourceId) continue;
+		const matches = targets.filter((target) => target.sourceId !== session.sourceId && target.agent === session.agent
+			&& !target.identity?.sessionId && target.identity?.terminalId === session.identity.terminalId
+			&& target.identity?.processId && target.identity.processId === session.identity.processId);
+		if (matches.length === 1) session.reconnectFromSourceId = matches[0].sourceId;
+	}
+	return inventory;
+}
+
 async function showReplyNotification(session, notificationCommand = herdr) {
 	const title = `Todos · ${session.agent} · ${session.workspace} / ${session.tab}`.slice(0, 160);
 	const body = String(session.title || 'New reply').slice(0, 140);
@@ -916,6 +927,7 @@ export async function runOnce({
 	const token = suppliedToken || await requireToken();
 	const base = suppliedBase || baseUrl();
 	const history = await request(`/kanban/work/bridge/history-targets?bridgeId=${encodeURIComponent(state.bridgeId)}`, { token, base });
+	reconnectCurrentFallbacks(inventory, history.sessions || []);
 	const activeSources = new Set(inventory.flatMap((session) => [session.sourceId, session.reconnectFromSourceId].filter(Boolean)));
 	inventory.push(...await recoverOfflineHistory(history.sessions || [], { state, activeSources }));
 	const syncResult = await syncInventory(inventory, { state, context, base, token, request });
