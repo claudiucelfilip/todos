@@ -707,7 +707,6 @@ export default function CardDetailPanel({
     >
       <div className="dt-top">
         <Ring card={card} showChecklistProgress readOnly={ro} onClick={() => store.cycleRing(card.id)} />
-        {!phone && titleField}
         {newId.current === card.id && <span className="dt-new mono">{card.kind === 'todo' ? 'New to do' : 'New note'}</span>}
         <div className="dt-top-actions">
           {onAskAssistant && !phone && (
@@ -798,7 +797,7 @@ export default function CardDetailPanel({
       )}
 
       <div className="dt-head">
-        {phone && titleField}
+        {titleField}
         {card.titleBy === 'ai' && card.title && !ro && (
           <span className="dt-ai-chip mono">
             <svg viewBox="0 0 24 24" width="11" height="11" aria-hidden>
