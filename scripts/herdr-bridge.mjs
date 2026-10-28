@@ -39,6 +39,7 @@ function emptyState() {
 		historyLinks: {},
 		journal: {},
 		notificationEventIds: [],
+		workNotificationCursor: null,
 		bootstrapComplete: false,
 	};
 }
@@ -142,6 +143,7 @@ async function persistStateChanges(state) {
 		current.transcripts = { ...current.transcripts, ...state.transcripts };
 		current.journal = { ...current.journal, ...state.journal };
 		current.notificationEventIds = [...new Set([...(current.notificationEventIds || []), ...(state.notificationEventIds || [])])].slice(-3000);
+		current.workNotificationCursor = state.workNotificationCursor;
 		Object.assign(state, current);
 	});
 }
@@ -556,6 +558,38 @@ async function showReplyNotification(session, notificationCommand = herdr) {
 	await notificationCommand(['notification', 'show', title, '--body', body, '--sound', 'done']).catch(() => {});
 }
 
+export async function pollDesktopWorkNotifications(config, { state, fetchImpl = fetch, notificationCommand = herdr, now = Date.now() } = {}) {
+	if (process.env.HERDR_WORK_NOTIFY !== '1' || !config?.topic || !config?.server) return 0;
+	const server = new URL(config.server);
+	if (server.protocol !== 'https:' && !(server.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(server.hostname))) throw new Error('Work notification server must use HTTPS');
+	const cursor = state.workNotificationCursor;
+	if (!cursor || cursor.topic !== config.topic) {
+		state.workNotificationCursor = { topic: config.topic, since: String(Math.floor(now / 1000)), lastPollAt: now };
+		return 0;
+	}
+	if (now - cursor.lastPollAt < 15000) return 0;
+	cursor.lastPollAt = now;
+	const url = new URL(`${encodeURIComponent(config.topic)}/json`, `${server.href.replace(/\/$/, '')}/`);
+	url.searchParams.set('poll', '1');
+	url.searchParams.set('since', cursor.id || cursor.since);
+	const response = await fetchImpl(url, { signal: AbortSignal.timeout(10000) });
+	if (!response.ok) throw new Error(`ntfy poll answered ${response.status}`);
+	const body = await response.text();
+	if (body.length > MAX_JSON_BYTES) throw new Error('ntfy poll response was too large');
+	let shown = 0;
+	for (const line of body.split('\n')) {
+		if (!line.trim()) continue;
+		const message = JSON.parse(line);
+		if (message.event !== 'message' || message.topic !== config.topic || typeof message.id !== 'string') continue;
+		const title = String(message.title || 'Agent work waiting for you').slice(0, 160);
+		const text = String(message.message || 'Open Work to review it.').slice(0, 240);
+		await notificationCommand(['notification', 'show', title, '--body', text, '--sound', 'done']);
+		cursor.id = message.id;
+		shown++;
+	}
+	return shown;
+}
+
 async function requireToken() {
 	let token = process.env.TODOS_WORK_TOKEN;
 	if (!token && process.env.TODOS_WORK_TOKEN_FILE) {
@@ -931,6 +965,9 @@ export async function runOnce({
 	const activeSources = new Set(inventory.flatMap((session) => [session.sourceId, session.reconnectFromSourceId].filter(Boolean)));
 	inventory.push(...await recoverOfflineHistory(history.sessions || [], { state, activeSources }));
 	const syncResult = await syncInventory(inventory, { state, context, base, token, request });
+	await persistStateChanges(state);
+	try { await pollDesktopWorkNotifications(history.notifications, { state, notificationCommand }); }
+	catch (error) { process.stderr.write(`${nowIso()} desktop Work notification check failed: ${error.message}\n`); }
 	await persistStateChanges(state);
 	if (wasBootstrapped && process.env.HERDR_WORK_NOTIFY === '1') {
 		const inventoryBySource = new Map(inventory.map((session) => [session.sourceId, session]));

@@ -10,6 +10,7 @@ import {
 	currentSessionFor,
 	findAgentProcess,
 	handleCommand,
+	pollDesktopWorkNotifications,
 	pollCommands,
 	recoverOfflineHistory,
 	reconnectCurrentFallbacks,
@@ -281,6 +282,32 @@ test('reconnects a native session to the fallback card from its exact process', 
 	const ambiguous = [{ sourceId: 'native', agent: 'codex', identity }];
 	reconnectCurrentFallbacks(ambiguous, [fallback, { ...fallback, sourceId: 'other-fallback' }]);
 	assert.equal(ambiguous[0].reconnectFromSourceId, undefined);
+});
+
+test('desktop Work notifications start fresh and advance the ntfy cursor after display', async () => {
+	const previous = process.env.HERDR_WORK_NOTIFY;
+	process.env.HERDR_WORK_NOTIFY = '1';
+	try {
+		const state = {};
+		const config = { server: 'https://ntfy.example.test', topic: 'private-work-topic' };
+		const shown = [];
+		const urls = [];
+		const fetchImpl = async (url) => {
+			urls.push(url);
+			return { ok: true, text: async () => `${JSON.stringify({ event: 'message', id: 'message-1', topic: config.topic, title: 'Work is waiting', message: 'Open the card.' })}\n` };
+		};
+		const notificationCommand = async (args) => shown.push(args);
+		assert.equal(await pollDesktopWorkNotifications(config, { state, fetchImpl, notificationCommand, now: 1_000_000 }), 0);
+		assert.equal(shown.length, 0);
+		assert.equal(await pollDesktopWorkNotifications(config, { state, fetchImpl, notificationCommand, now: 1_016_000 }), 1);
+		assert.deepEqual(shown[0], ['notification', 'show', 'Work is waiting', '--body', 'Open the card.', '--sound', 'done']);
+		assert.equal(urls[0].searchParams.get('since'), '1000');
+		assert.equal(state.workNotificationCursor.id, 'message-1');
+		assert.equal(await pollDesktopWorkNotifications(config, { state, fetchImpl, notificationCommand, now: 1_017_000 }), 0);
+	} finally {
+		if (previous === undefined) delete process.env.HERDR_WORK_NOTIFY;
+		else process.env.HERDR_WORK_NOTIFY = previous;
+	}
 });
 
 test('Pi foreground identity checks both process name and argv0', () => {

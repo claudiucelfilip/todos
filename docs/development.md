@@ -510,10 +510,12 @@ updates** queues a catch-up request only for sessions you select. The bridge may
 a moment to deliver it; a delivered request does not prove that the agent checked
 project sources. Confirm the agent's reply in the conversation. **Open original** queues
 a focus request for the exact session and does not claim that the agent has replied.
-An unread reply from an idle agent sends a reminder through the personal room's ntfy
-topic after one hour, then once a day while it remains unread. Marking the reply
-read or moving the Work card to Done stops the reminders. The push contains no
-task title or reply text; it opens the Work card.
+An unread reply from an idle agent sends a reminder through a separate Work ntfy
+topic after one hour, then once a day while it remains unread. The Herdr bridge
+polls that topic and shows the alert on the Mac when desktop notifications are on.
+The phone does not receive Work reminders unless it subscribes to the Work topic.
+Marking the reply read or moving the card to Done stops reminders. The ntfy push
+contains no task title or reply text; it links to the Work card.
 
 The activity controls use shared `ActivityToolbar` and `SelectionMenu` components.
 They accept filter counts, card choices, and action callbacks; `WorkToolbar` adapts the

@@ -544,7 +544,10 @@ async function workRoute(req, url, json) {
       if (p === '/kanban/work') return json(workStore.overview());
       if (p === '/kanban/work/conversation') return json(workStore.conversation(url.searchParams.get('id')));
       if (p === '/kanban/work/bridge/commands') return json(workStore.commands(url.searchParams.get('bridgeId')));
-      if (p === '/kanban/work/bridge/history-targets') return json({ sessions: workStore.bridgeHistoryTargets(url.searchParams.get('bridgeId')) });
+      if (p === '/kanban/work/bridge/history-targets') return json({
+        sessions: workStore.bridgeHistoryTargets(url.searchParams.get('bridgeId')),
+        notifications: { server: NTFY_SERVER, topic: WORK_NTFY_TOPIC },
+      });
       return json({ error: 'not_found' }, 404);
     }
     if (req.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
@@ -587,6 +590,7 @@ async function workRoute(req, url, json) {
 const NTFY_SERVER = (process.env.NTFY_SERVER || 'https://ntfy.sh').replace(/\/$/, '');
 const NTFY_TOPIC_FILE = path.join(DATA_DIR, 'ntfy-topic');
 const NTFY_TOPIC = process.env.NTFY_TOPIC || loadTopic();
+const WORK_NTFY_TOPIC = WORK_ROOM ? loadWorkTopic() : '';
 const APP_URL = (process.env.APP_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
 const sendEmail = emailSender(process.env, APP_URL);
 const REMINDER_TICK_MS = Number(process.env.REMINDER_TICK_MS) || 15000;
@@ -604,6 +608,19 @@ function loadTopic() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(NTFY_TOPIC_FILE, t + '\n', { mode: 0o600 });
   return t;
+}
+
+function loadWorkTopic() {
+  const file = path.join(DATA_DIR, 'work-ntfy-topic');
+  try {
+    const topic = fs.readFileSync(file, 'utf8').trim();
+    if (topic) return topic;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const topic = 'todos-work-' + crypto.randomBytes(24).toString('hex');
+  fs.writeFileSync(file, topic + '\n', { mode: 0o600 });
+  return topic;
 }
 
 const STATUSES = ['todo', 'doing', 'done'];
@@ -889,8 +906,8 @@ function externalStatus(b, card) {
 }
 
 /** ntfy JSON publishing (POST to the server root): any title, and URLs with "," or ";" survive. */
-async function sendNtfy({ title, body, click, link }) {
-  const msg = { topic: roomTopic(), title, message: body, tags: ['alarm_clock'], priority: 4 };
+async function sendNtfy({ title, body, click, link, topic }) {
+  const msg = { topic: topic || roomTopic(), title, message: body, tags: ['alarm_clock'], priority: 4 };
   if (click) msg.click = click;
   if (link) msg.actions = [{ action: 'view', label: 'Open link', url: link }];
   const res = await fetch(`${NTFY_SERVER}/`, {
@@ -929,7 +946,7 @@ async function checkWorkPending() {
       await roomContext.run('personal', () => sendNtfy({
         title: due.length === 1 ? 'Agent work waiting for you' : `${due.length} agent discussions waiting`,
         body: due.length === 1 ? 'An agent finished, and its reply is still unread.' : 'Finished agent replies are still unread in Work.',
-        click,
+        click, topic: WORK_NTFY_TOPIC,
       }));
       for (const session of due) workPendingState[session.cardId].lastSentAt = now;
       saveWorkPending();

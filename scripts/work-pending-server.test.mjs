@@ -29,6 +29,8 @@ test('a finished unread Work reply sends one private-topic reminder after the de
     assert.equal(res.status, 200);
   };
   await sync([{ id: 'baseline', kind: 'reply', text: 'Older reply', at: new Date().toISOString() }]);
+  const config = await fetch(`${server.base}/kanban/work/bridge/history-targets?bridgeId=local`, { headers: { Authorization: `Bearer ${token}` } }).then(res => res.json());
+  assert.equal(config.notifications.topic, fs.readFileSync(path.join(dir, 'work-ntfy-topic'), 'utf8').trim());
   await sync([{ id: 'new', kind: 'reply', text: 'Ready for review', at: new Date().toISOString() }]);
   const overview = await fetch(`${server.base}/kanban/work`, { headers: { Authorization: 'Bearer api-test' } }).then(res => res.json());
   assert.equal(overview.sessions[0].unread, 1);
@@ -45,5 +47,6 @@ test('a finished unread Work reply sends one private-topic reminder after the de
   assert.equal(pushes.length, 1);
   assert.equal(pushes[0].message, 'An agent finished, and its reply is still unread.');
   assert.ok(pushes[0].click.includes(`#card/${overview.sessions[0].cardId}`));
-  assert.equal(pushes[0].topic, fs.readFileSync(path.join(dir, 'ntfy-topic'), 'utf8').trim());
+  assert.equal(pushes[0].topic, fs.readFileSync(path.join(dir, 'work-ntfy-topic'), 'utf8').trim());
+  assert.notEqual(pushes[0].topic, fs.readFileSync(path.join(dir, 'ntfy-topic'), 'utf8').trim());
 });
