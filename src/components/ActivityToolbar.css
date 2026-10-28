@@ -40,6 +40,8 @@
   .activity-toolbar { gap: 4px; margin-top: 4px; }
   .activity-filters { width: 100%; overflow-x: auto; scrollbar-width: none; }
   .activity-filter { flex: none; padding: 8px; min-height: 40px; white-space: nowrap; }
-  .activity-actions { width: 100%; justify-content: space-between; }
-  .activity-action { min-height: 40px; padding: 8px 10px; }
+  .activity-actions { width: 100%; justify-content: space-between; flex-wrap: wrap; }
+  .activity-actions > :is(.activity-summary-anchor, .selection-menu-anchor) { flex: none; }
+  :root .app .activity-actions .label-filter-btn { gap: 6px; padding: 0 8px; font-size: 13px; white-space: nowrap; }
+  .activity-action { min-height: 44px; padding: 8px 10px; white-space: nowrap; }
 }

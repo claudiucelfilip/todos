@@ -83,8 +83,8 @@ export default function ActivitySummary({ count, loading, error, items, since, t
     if (!snapshot || loading || snapshot.count === 0) setSnapshot({ count, items, since, through, truncated, hasMore, sourceJournalGap });
   }, [open, snapshot, loading, count, items, since, through, truncated, hasMore, sourceJournalGap]);
   return <div className="activity-summary-anchor">
-    <button ref={trigger} type="button" className="activity-summary-trigger label-filter-btn" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
-      <span>Since you left</span>{count > 0 && <span className="activity-summary-count">{count}{truncated || hasMore ? '+' : ''}</span>}
+    <button ref={trigger} type="button" className="activity-summary-trigger label-filter-btn" aria-label={`Since you left${count > 0 ? ` ${count}` : ''}`} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+      <span className="activity-summary-label-wide" aria-hidden="true">Since you left</span><span className="activity-summary-label-compact" aria-hidden="true">Catch up</span>{count > 0 && <span className="activity-summary-count" aria-hidden="true">{count}{truncated || hasMore ? '+' : ''}</span>}
     </button>
     {presence.mounted && createPortal(<ActivitySummaryPopup
       count={snapshot?.count ?? count} loading={loading} error={error} cursorAhead={cursorAhead} onResetReviewPoint={onResetReviewPoint} sourceJournalGap={snapshot ? snapshot.sourceJournalGap : sourceJournalGap} items={snapshot?.items ?? items} since={snapshot?.since ?? since} through={snapshot?.through ?? through} truncated={snapshot?.truncated ?? truncated} hasMore={snapshot?.hasMore ?? hasMore}

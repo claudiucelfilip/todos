@@ -537,6 +537,8 @@ the model never chooses which discussions to merge or where to send a request.
 **Since you left** shows captured activity since the last explicit review on this device.
 Opening it does not clear activity or mark conversation replies read. **Mark reviewed**
 advances only through the displayed snapshot; changes that arrive meanwhile remain new.
+**Review earlier activity** reopens retained history without changing conversation read
+state. On narrow screens the same catch-up control is labeled **Catch up**.
 The review cursor is scoped to the signed-in account and room in local storage.
 The journal is bounded, so the view warns when an older part of the range has expired.
 
