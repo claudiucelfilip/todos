@@ -188,6 +188,7 @@ export async function makePlan(options, deps = {}) {
 	const shareDir = path.join(home, '.local/share/todos-work');
 	const copiedBridge = path.join(shareDir, 'scripts/herdr-bridge.mjs');
 	const copiedTranscript = path.join(shareDir, 'shared/herdr-transcripts.mjs');
+	const copiedEvents = path.join(shareDir, 'shared/herdr-events.mjs');
 	const stateDir = path.join(home, '.local/state/todos-work');
 	const tokenFile = path.join(stateDir, 'bridge-token');
 	const statePath = path.join(stateDir, 'herdr-bridge.json');
@@ -196,9 +197,10 @@ export async function makePlan(options, deps = {}) {
 	const piExtension = path.join(home, '.pi/agent/extensions/todos-work.ts');
 	const tokenStat = await stat(options.tokenFile);
 	if (!tokenStat.isFile() || tokenStat.size < 1 || tokenStat.size > 16 * 1024) throw new Error('--token-file must be a nonempty regular file under 16 KiB');
-	const [plistSource, hooksSource] = await Promise.all([
+	const [plistSource, hooksSource, eventsSource] = await Promise.all([
 		readFile(path.join(ROOT, 'scripts/herdr-bridge.mjs')),
 		readFile(path.join(ROOT, 'shared/herdr-transcripts.mjs')),
+		readFile(path.join(ROOT, 'shared/herdr-events.mjs')),
 	]);
 	const piSource = buildPiExtension({ nodePath, bridgePath: copiedBridge });
 	let hooksText = '{}\n';
@@ -206,8 +208,8 @@ export async function makePlan(options, deps = {}) {
 	const mergedHooks = mergeCodexHooks(hooksText, { nodePath, bridgePath: copiedBridge });
 	const plistText = buildPlist({ nodePath, bridgePath: copiedBridge, socket, base, tokenFile, statePath, machine, herdrPath });
 	return {
-		options: { ...options, base, machine, session }, paths: { shareDir, copiedBridge, copiedTranscript, stateDir, tokenFile, statePath, plistPath, codexHooks, piExtension },
-		files: { bridge: plistSource, transcript: hooksSource, pi: piSource, hooks: mergedHooks, plist: plistText },
+		options: { ...options, base, machine, session }, paths: { shareDir, copiedBridge, copiedTranscript, copiedEvents, stateDir, tokenFile, statePath, plistPath, codexHooks, piExtension },
+		files: { bridge: plistSource, transcript: hooksSource, events: eventsSource, pi: piSource, hooks: mergedHooks, plist: plistText },
 		socket, nodePath, herdrPath,
 	};
 }
@@ -234,6 +236,7 @@ export async function installPlan(plan, deps = {}) {
 	if (!tokenBytes.length || tokenBytes.length > 16 * 1024) throw new Error('Token file became empty or exceeded 16 KiB');
 	await updateFile(plan.paths.copiedBridge, plan.files.bridge, { mode: 0o600 });
 	await updateFile(plan.paths.copiedTranscript, plan.files.transcript, { mode: 0o600 });
+	await updateFile(plan.paths.copiedEvents, plan.files.events, { mode: 0o600 });
 	await updateFile(plan.paths.tokenFile, tokenBytes, { mode: 0o600 });
 	await updateFile(plan.paths.plistPath, plan.files.plist, { mode: 0o600 });
 	await updateFile(plan.paths.codexHooks, plan.files.hooks, { mode: 0o600 });

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { lstat, mkdir, open, readFile, realpath, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { collectTranscriptEvents } from '../shared/herdr-transcripts.mjs';
+import { acknowledgeHerdrJournal, appendHerdrJournal, mergeHerdrJournals, runEventDriven } from '../shared/herdr-events.mjs';
 
 const execFile = promisify(execFileCallback);
 const HOME = homedir();
@@ -38,6 +39,8 @@ function emptyState() {
 		transcripts: {},
 		historyLinks: {},
 		journal: {},
+		herdrEvents: { nextCursor: 0, acknowledgedCursor: 0, oldestCursor: 0, events: [] },
+		verifiedPaneIdentities: {},
 		notificationEventIds: [],
 		workNotificationCursor: null,
 		bootstrapComplete: false,
@@ -53,6 +56,8 @@ async function readState() {
 		parsed.transcripts ||= {};
 		parsed.historyLinks ||= {};
 		parsed.journal ||= {};
+		parsed.herdrEvents ||= { nextCursor: 0, acknowledgedCursor: 0, oldestCursor: 0, events: [] };
+		parsed.verifiedPaneIdentities ||= {};
 		parsed.notificationEventIds ||= [];
 		return parsed;
 	} catch (error) {
@@ -142,6 +147,8 @@ async function persistStateChanges(state) {
 		current.bootstrapComplete = state.bootstrapComplete;
 		current.transcripts = { ...current.transcripts, ...state.transcripts };
 		current.journal = { ...current.journal, ...state.journal };
+		current.herdrEvents = mergeHerdrJournals(current.herdrEvents, state.herdrEvents);
+		current.verifiedPaneIdentities = Object.fromEntries(Object.entries({ ...current.verifiedPaneIdentities, ...state.verifiedPaneIdentities }).slice(-1000));
 		current.notificationEventIds = [...new Set([...(current.notificationEventIds || []), ...(state.notificationEventIds || [])])].slice(-3000);
 		current.workNotificationCursor = state.workNotificationCursor;
 		Object.assign(state, current);
@@ -374,6 +381,7 @@ async function hookForPane(state, pane, processId) {
 
 export async function buildInventory({ state, context, dryRun = false, readTranscripts = true, getProcessIdentity = processIdentity, resolveTranscript = transcriptFor, resolveResumeHook = codexResumeHookForPane } = {}) {
 	const snapshot = context.snapshot;
+	state.verifiedPaneIdentities ||= {};
 	const workspaceById = new Map(snapshot.workspaces.map((item) => [item.workspace_id, item]));
 	const tabById = new Map(snapshot.tabs.map((item) => [item.tab_id, item]));
 	const inventory = [];
@@ -445,6 +453,17 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 			};
 		}
 		const { pane, processId, sessionId } = [...members].sort((a, b) => panePriority(b.pane) - panePriority(a.pane))[0];
+		for (const member of members) {
+			if (member.pane.agent_status === 'offline' || !member.pane.terminal_id) continue;
+			state.verifiedPaneIdentities[member.pane.pane_id] = {
+				workspaceId: member.pane.workspace_id,
+				tabId: member.pane.tab_id,
+				paneId: member.pane.pane_id,
+				terminalId: member.pane.terminal_id,
+				agent: member.pane.agent,
+				...(member.sessionId ? { sessionId: member.sessionId } : {}),
+			};
+		}
 		const workspace = workspaceById.get(pane.workspace_id);
 		const tab = tabById.get(pane.tab_id);
 		const reconnectFromSourceId = linkedHistorySource(state, pane.agent, sessionId);
@@ -464,7 +483,7 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 			workspace: workspace?.label || pane.workspace_id,
 			tabId: pane.tab_id,
 			tab: tab?.label || pane.tab_id,
-			title: pane.terminal_title_stripped || pane.terminal_title || pane.agent,
+			title: pane.label || pane.terminal_title_stripped || pane.terminal_title || pane.agent,
 			agent: pane.agent,
 			state: agentState(pane.agent_status),
 			connected: pane.agent_status !== 'offline',
@@ -539,6 +558,34 @@ export async function recoverOfflineHistory(targets, { state, activeSources = ne
 		});
 	}
 	return recovered;
+}
+
+function rememberVerifiedPaneIdentities(state, inventory) {
+	const known = { ...(state.verifiedPaneIdentities || {}) };
+	for (const session of inventory) {
+		if (!session.connected || !session.identity?.paneId || !session.identity?.terminalId || !session.identity?.agent) continue;
+		known[session.identity.paneId] = {
+			workspaceId: session.workspaceId,
+			tabId: session.tabId,
+			paneId: session.identity.paneId,
+			terminalId: session.identity.terminalId,
+			agent: session.identity.agent,
+			...(session.identity.sessionId ? { sessionId: session.identity.sessionId } : {}),
+		};
+	}
+	state.verifiedPaneIdentities = Object.fromEntries(Object.entries(known).slice(-1000));
+	state.herdrEvents.events = (state.herdrEvents?.events || []).map((event) => {
+		const verified = event.paneId ? known[event.paneId] : null;
+		return verified ? {
+			...event,
+			workspaceId: verified.workspaceId,
+			tabId: verified.tabId,
+			paneId: verified.paneId,
+			terminalId: verified.terminalId,
+			agent: verified.agent,
+			...(verified.sessionId ? { sessionId: verified.sessionId } : {}),
+		} : event;
+	});
 }
 
 export function reconnectCurrentFallbacks(inventory, targets) {
@@ -627,7 +674,12 @@ async function apiRequest(route, { method = 'GET', body, token, base } = {}) {
 	if (text) {
 		try { value = JSON.parse(text); } catch { throw new Error(`Work API returned invalid JSON (${response.status})`); }
 	}
-	if (!response.ok) throw new Error(`Work API ${method} ${url.pathname} failed (${response.status})`);
+	if (!response.ok) {
+		const code = typeof value.error?.code === 'string' ? value.error.code.slice(0, 80) : '';
+		const message = typeof value.error?.message === 'string' ? value.error.message.slice(0, 240) : '';
+		const detail = [code, message].filter(Boolean).join(': ');
+		throw new Error(`Work API ${method} ${url.pathname} failed (${response.status})${detail ? `: ${detail}` : ''}`);
+	}
 	return value;
 }
 
@@ -644,6 +696,60 @@ export async function syncInventory(inventory, { state, context, base, token, re
 			sessions: inventory,
 		},
 	});
+}
+
+export async function appendHerdrEvent(state, event) {
+	if (!event || !event.id || !event.type) return false;
+	await withStateLock(async (current) => {
+		const pane = event.paneId ? current.verifiedPaneIdentities?.[event.paneId] : null;
+		const enriched = pane ? {
+			...event,
+			workspaceId: event.workspaceId || pane.workspaceId,
+			tabId: event.tabId || pane.tabId,
+			terminalId: event.terminalId || pane.terminalId,
+			agent: event.agent || pane.agent,
+			sessionId: event.sessionId || pane.sessionId,
+		} : event;
+		current.herdrEvents = appendHerdrJournal(current.herdrEvents, { ...enriched, serverSession: current.serverSession });
+		Object.assign(state, current);
+	});
+	return true;
+}
+
+export async function syncHerdrEventJournal({ state, context, base, token, request = apiRequest, batchSize = 100 } = {}) {
+	let sent = 0;
+	while (state.herdrEvents?.events?.length) {
+		const first = state.herdrEvents.events[0];
+		const scope = first.serverSession || context.serverSession;
+		const batch = [];
+		for (const event of state.herdrEvents.events) {
+			if ((event.serverSession || context.serverSession) !== scope || batch.length >= batchSize) break;
+			batch.push(event);
+		}
+		const cursor = batch.at(-1).cursor;
+		const events = batch.map(({ cursor: _cursor, serverSession: _serverSession, ...event }) => event);
+		const response = await request('/kanban/work/bridge/events', {
+			method: 'POST', base, token,
+			body: {
+				bridgeId: state.bridgeId,
+				machine: state.machine,
+				serverSession: scope,
+				cursor,
+				events,
+			},
+		});
+		const accepted = Number(response.acceptedCursor);
+		if (!Number.isSafeInteger(accepted) || accepted < (Number(state.herdrEvents.acknowledgedCursor) || 0) || accepted > cursor) {
+			throw new Error('Work event journal returned an invalid accepted cursor');
+		}
+		await withStateLock(async (current) => {
+			current.herdrEvents = acknowledgeHerdrJournal(current.herdrEvents, accepted);
+			Object.assign(state, current);
+		});
+		sent += batch.length;
+		if (accepted < cursor) break;
+	}
+	return sent;
 }
 
 export function sameIdentity(expected, actual, kind = 'ask') {
@@ -936,6 +1042,7 @@ export async function runOnce({
 	resolveResumeHook = codexResumeHookForPane,
 	base: suppliedBase,
 	token: suppliedToken,
+	skipCommandPolling = false,
 } = {}) {
 	let state;
 	if (dryRun) {
@@ -955,6 +1062,7 @@ export async function runOnce({
 	const wasBootstrapped = state.bootstrapComplete;
 	const existingTranscriptSources = new Set(Object.keys(state.transcripts));
 	const inventory = await buildInventory({ state, context, dryRun, getProcessIdentity, resolveTranscript, resolveResumeHook });
+	rememberVerifiedPaneIdentities(state, inventory);
 	if (dryRun) {
 		return { bridgeId: state.bridgeId, machine: state.machine, serverSession: context.serverSession, sessions: inventory.length, transcripts: inventory.filter((session) => session.transcriptAvailable).length, events: inventory.reduce((count, session) => count + session.events.length, 0) };
 	}
@@ -965,6 +1073,7 @@ export async function runOnce({
 	const activeSources = new Set(inventory.flatMap((session) => [session.sourceId, session.reconnectFromSourceId].filter(Boolean)));
 	inventory.push(...await recoverOfflineHistory(history.sessions || [], { state, activeSources }));
 	const syncResult = await syncInventory(inventory, { state, context, base, token, request });
+	if (state.herdrEvents?.events?.length) await syncHerdrEventJournal({ state, context, base, token, request });
 	await persistStateChanges(state);
 	try { await pollDesktopWorkNotifications(history.notifications, { state, notificationCommand }); }
 	catch (error) { process.stderr.write(`${nowIso()} desktop Work notification check failed: ${error.message}\n`); }
@@ -984,12 +1093,24 @@ export async function runOnce({
 			await showReplyNotification(session, notificationCommand);
 		}
 	}
-	await reconcileInterruptedCommands({ state, base, token });
-	const resolveSession = (sourceId, currentState, currentContext, expectedIdentity) =>
-		currentSessionFor(sourceId, currentState, currentContext, expectedIdentity, getProcessIdentity, resolveResumeHook);
-	await pollCommands({ state, context, base, token, request, resolveSession, refreshContext: () => getContext(state.machine), herdrCommand });
-	await persistStateChanges(state);
+	if (!skipCommandPolling) {
+		await reconcileInterruptedCommands({ state, base, token, request });
+		const resolveSession = (sourceId, currentState, currentContext, expectedIdentity) =>
+			currentSessionFor(sourceId, currentState, currentContext, expectedIdentity, getProcessIdentity, resolveResumeHook);
+		await pollCommands({ state, context, base, token, request, resolveSession, refreshContext: () => getContext(state.machine), herdrCommand });
+		await persistStateChanges(state);
+	}
 	return { bridgeId: state.bridgeId, sessions: inventory.length };
+}
+
+export async function pollBridgeCommandsOnce({ request = apiRequest, getContext = getHerdrContext, herdrCommand = herdr } = {}) {
+	const state = await readState();
+	const token = await requireToken();
+	const base = baseUrl();
+	const context = { serverSession: state.serverSession, snapshot: { panes: [] } };
+	await reconcileInterruptedCommands({ state, base, token, request });
+	await pollCommands({ state, context, base, token, request, refreshContext: () => getContext(state.machine), herdrCommand });
+	await persistStateChanges(state);
 }
 
 export async function linkOfflineHistory(sourceId, sessionId, { request = apiRequest, base, token } = {}) {
@@ -1037,15 +1158,25 @@ async function run() {
 		process.stdout.write(`${JSON.stringify(await runOnce())}\n`);
 		return;
 	}
-	while (true) {
-		try {
-			const result = await runOnce();
+	await runEventDriven({
+		runCycle: async () => {
+			const result = await runOnce({ skipCommandPolling: true });
 			process.stdout.write(`${JSON.stringify({ at: nowIso(), ...result })}\n`);
-		} catch (error) {
-			process.stderr.write(`${nowIso()} bridge cycle failed: ${error.message}\n`);
-		}
-		await new Promise((resolve) => setTimeout(resolve, LOOP_INTERVAL_MS));
-	}
+		},
+		pollCycle: () => pollBridgeCommandsOnce(),
+		getPaneIds: async () => {
+			const context = await getHerdrContext();
+			await withStateLock(async (state) => { state.serverSession = context.serverSession; });
+			return context.snapshot.panes.map((pane) => pane.pane_id);
+		},
+		appendEvent: async (event) => {
+			const state = await readState();
+			await appendHerdrEvent(state, event);
+		},
+		socketPath: process.env.HERDR_SOCKET_PATH,
+		reconcileMs: LOOP_INTERVAL_MS * 10,
+		onError: (error) => process.stderr.write(`${nowIso()} bridge cycle failed: ${error.message}\n`),
+	});
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

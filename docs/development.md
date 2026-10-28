@@ -523,6 +523,29 @@ Herdr connection to those components. New connectors can reuse the controls with
 exposing session IDs or Herdr-specific wording. Activity currently appears in Work,
 which is the first room with an activity provider; other rooms keep their existing UI.
 
+Work also keeps a bounded activity journal for catch-up. The bridge listens to Herdr's
+socket events for pane, tab, workspace, layout, and agent changes, and reconciles a
+snapshot after reconnecting. Terminal output and focus changes do not become catch-up
+items. Periodic snapshots remain the recovery path when event delivery is unavailable.
+Herdr frames have no stable event ID, so a lifecycle event replayed after reconnect
+may appear twice. A full local journal records an explicit gap instead of hiding loss.
+The tested Herdr version does not emit a frame for an explicit pane rename; its new
+name is picked up by the next snapshot, within 30 seconds while connected.
+Conversation identity and follow-up routing still use verified session and process IDs;
+the model never chooses which discussions to merge or where to send a request.
+
+**Since you left** shows captured activity since the last explicit review on this device.
+Opening it does not clear activity or mark conversation replies read. **Mark reviewed**
+advances only through the displayed snapshot; changes that arrive meanwhile remain new.
+The review cursor is scoped to the signed-in account and room in local storage.
+The journal is bounded, so the view warns when an older part of the range has expired.
+
+Catch-up can summarize substantive captured changes with the server's existing local
+model. It runs only on request and caches the result for that exact evidence range.
+Mechanical changes need no model call. If the model is unavailable, the captured facts
+remain available. Catch-up sends no prompts to agents and does not independently verify
+their claims; **Check updates** remains the separate action for asking selected agents.
+
 ### Sherlock handoff
 
 A connected personal account can ask Sherlock from any saved note’s editor. The optional

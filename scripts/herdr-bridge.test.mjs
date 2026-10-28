@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
 	buildInventory,
+	appendHerdrEvent,
 	codexResumeId,
 	currentSessionFor,
 	findAgentProcess,
@@ -18,6 +19,7 @@ import {
 	runOnce,
 	sameIdentity,
 	sourceIdFor,
+	syncHerdrEventJournal,
 	writeHookIdentity,
 } from './herdr-bridge.mjs';
 import { createWorkStore } from '../shared/work-store.mjs';
@@ -27,8 +29,190 @@ import {
 	parseCodexRecord,
 	parsePiRecord,
 } from '../shared/herdr-transcripts.mjs';
+import {
+	acknowledgeHerdrJournal,
+	appendHerdrJournal,
+	buildHerdrSubscriptions,
+	mergeHerdrJournals,
+	normalizeHerdrEvent,
+	parseHerdrFrames,
+	runEventDriven,
+} from '../shared/herdr-events.mjs';
 
 const fallbackTime = '2026-10-26T12:00:00.000Z';
+
+test('Herdr event normalization keeps lifecycle metadata and excludes output, focus, and path data', () => {
+	const created = normalizeHerdrEvent({ event: 'pane_agent_detected', data: {
+		type: 'pane_agent_detected', pane_id: 'w1:p3', workspace_id: 'w1', agent: 'codex',
+		pane: { pane_id: 'w1:p3', workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-3', agent: 'codex', agent_session: { kind: 'id', value: 'stale-session' }, foreground_cwd: '/private/project' },
+	} }, { id: 'evt-1', at: fallbackTime, verifiedPane: { paneId: 'w1:p3', terminalId: 'term-3', agent: 'codex', sessionId: 'session-3', tabId: 'w1:t1', workspaceId: 'w1' } });
+	assert.deepEqual(created, {
+		id: 'evt-1', at: fallbackTime, type: 'pane_agent_detected',
+		workspaceId: 'w1', tabId: 'w1:t1', paneId: 'w1:p3', terminalId: 'term-3', agent: 'codex', sessionId: 'session-3', data: {},
+	});
+	assert.equal(normalizeHerdrEvent({ event: 'pane_output_changed', data: { type: 'pane_output_changed', revision: 5 } }), null);
+	assert.equal(normalizeHerdrEvent({ event: 'pane_focused', data: { type: 'pane_focused' } }), null);
+	const renamed = normalizeHerdrEvent({ event: 'pane_updated', data: {
+		type: 'pane_updated', pane: { pane_id: 'w1:p3', workspace_id: 'w1', tab_id: 'w1:t1', label: 'Renamed pane', agent: 'codex' },
+	} }, { id: 'evt-rename', at: fallbackTime, verifiedPane: { paneId: 'w1:p3', terminalId: 'term-3', agent: 'codex', sessionId: 'session-3', tabId: 'w1:t1', workspaceId: 'w1' } });
+	assert.equal(renamed.data.label, 'Renamed pane');
+	const closed = normalizeHerdrEvent({ event: 'pane_closed', data: { type: 'pane_closed', pane_id: 'w1:p3', workspace_id: 'w1' } }, {
+		id: 'evt-2', at: fallbackTime, verifiedPane: { paneId: 'w1:p3', terminalId: 'term-3', agent: 'codex', sessionId: 'session-3', tabId: 'w1:t1', workspaceId: 'w1' },
+	});
+	assert.equal(closed.sessionId, 'session-3');
+	assert.equal(closed.terminalId, 'term-3');
+	assert.equal(JSON.stringify(closed).includes('/private/project'), false);
+});
+
+test('Herdr lifecycle replay has at-least-once IDs because frames have no source sequence', () => {
+	const frame = { event: 'workspace_updated', data: { type: 'workspace_updated', workspace: { workspace_id: 'w1' } } };
+	const first = normalizeHerdrEvent(frame, { at: fallbackTime });
+	const replay = normalizeHerdrEvent(frame, { at: fallbackTime });
+	assert.notEqual(first.id, replay.id);
+});
+
+test('Herdr event data is restricted to the server allowlist for each lifecycle type', () => {
+	const context = { at: fallbackTime, verifiedPane: { paneId: 'w1:p1', terminalId: 'term-1', agent: 'codex', sessionId: 'sid-1', tabId: 'w1:t1', workspaceId: 'w1' } };
+	assert.deepEqual(normalizeHerdrEvent({ event: 'workspace_updated', data: { type: 'workspace_updated', workspace: { workspace_id: 'w1', label: 'Workspace' } } }, context).data, {});
+	assert.deepEqual(normalizeHerdrEvent({ event: 'pane_agent_status_changed', data: { type: 'pane_agent_status_changed', agent_status: 'working', pane: { pane_id: 'w1:p1', label: 'Ignored' } } }, context).data, { agentStatus: 'working' });
+	assert.deepEqual(normalizeHerdrEvent({ event: 'pane_moved', data: { type: 'pane_moved', previous_pane_id: 'w1:p0', previous_tab_id: 'w1:t0', previous_workspace_id: 'w0', pane: { pane_id: 'w1:p1', label: 'Ignored' } } }, context).data, {
+		previousPaneId: 'w1:p0', previousTabId: 'w1:t0', previousWorkspaceId: 'w0',
+	});
+});
+
+test('Herdr event journal survives merges, acknowledges atomically, and stays bounded', () => {
+	let journal = appendHerdrJournal({}, { id: 'one', at: fallbackTime, type: 'pane_created', paneId: 'p1', data: {} });
+	journal = appendHerdrJournal(journal, { id: 'two', at: fallbackTime, type: 'pane_closed', paneId: 'p1', data: {} });
+	assert.equal(journal.nextCursor, 2);
+	assert.deepEqual(mergeHerdrJournals(journal, journal).events.map(event => event.id), ['one', 'two']);
+	const ack = acknowledgeHerdrJournal(journal, 1);
+	assert.equal(ack.acknowledgedCursor, 1);
+	assert.deepEqual(ack.events.map(event => event.id), ['two']);
+	const stale = mergeHerdrJournals(ack, journal);
+	assert.deepEqual(stale.events.map(event => event.id), ['two']);
+	assert.equal(stale.acknowledgedCursor, 1);
+	const bounded = appendHerdrJournal({}, { id: 'huge', at: fallbackTime, type: 'pane_created', data: { value: 'x'.repeat(2000) } }, { maxBytes: 256 });
+	assert.equal(bounded.events.length, 1);
+	assert.equal(bounded.events[0].type, 'event_journal_gap');
+	assert.deepEqual(bounded.events[0].data, { fromCursor: 1, toCursor: 1, count: 1 });
+	assert.equal(bounded.nextCursor, 2);
+	const scoped = appendHerdrJournal({}, { id: 'oversized', at: fallbackTime, type: 'pane_created', serverSession: 'server-a', data: { value: 'x'.repeat(2000) } }, { maxBytes: 256 });
+	assert.equal(scoped.events[0].serverSession, 'server-a');
+});
+
+test('event batches post only normalized metadata and acknowledge the accepted cursor', async (t) => {
+	const directory = await mkdtemp(path.join(os.tmpdir(), 'herdr-event-journal-sync-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const stateFile = path.join(directory, 'bridge.json');
+	const previousStatePath = process.env.HERDR_WORK_STATE;
+	process.env.HERDR_WORK_STATE = stateFile;
+	const state = {
+		bridgeId: 'bridge-a', machine: 'Local',
+		herdrEvents: appendHerdrJournal({}, { id: 'event-a', at: fallbackTime, type: 'pane_created', workspaceId: 'w1', tabId: 'w1:t1', paneId: 'w1:p1', terminalId: 'term', agent: 'codex', sessionId: 'sid', data: {} }),
+	};
+	await writeFile(stateFile, JSON.stringify({ version: 1, ...state, journal: {}, transcripts: {}, historyLinks: {}, hookSessions: {}, notificationEventIds: [] }));
+	t.after(() => { if (previousStatePath === undefined) delete process.env.HERDR_WORK_STATE; else process.env.HERDR_WORK_STATE = previousStatePath; });
+	let received;
+	const count = await syncHerdrEventJournal({
+		state, context: { serverSession: 'server-a' }, base: 'http://127.0.0.1', token: 'test-token',
+		request: async (route, options) => {
+			assert.equal(route, '/kanban/work/bridge/events');
+			received = options.body;
+			return { acceptedCursor: options.body.cursor, added: 1 };
+		},
+	});
+	assert.equal(count, 1);
+	assert.equal(received.cursor, 1);
+	assert.deepEqual(received.events[0], { id: 'event-a', at: fallbackTime, type: 'pane_created', workspaceId: 'w1', tabId: 'w1:t1', paneId: 'w1:p1', terminalId: 'term', agent: 'codex', sessionId: 'sid', data: {} });
+	assert.equal(state.herdrEvents.acknowledgedCursor, 1);
+	assert.equal(state.herdrEvents.events.length, 0);
+});
+
+test('event journal posts interleaved server scopes as contiguous cursor prefixes', async (t) => {
+	const directory = await mkdtemp(path.join(os.tmpdir(), 'herdr-event-scope-sync-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const stateFile = path.join(directory, 'bridge.json');
+	const previousStatePath = process.env.HERDR_WORK_STATE;
+	process.env.HERDR_WORK_STATE = stateFile;
+	t.after(() => { if (previousStatePath === undefined) delete process.env.HERDR_WORK_STATE; else process.env.HERDR_WORK_STATE = previousStatePath; });
+	let herdrEvents = {};
+	for (const [id, serverSession] of [['a1', 'A'], ['b2', 'B'], ['a3', 'A']]) {
+		herdrEvents = appendHerdrJournal(herdrEvents, { id, at: fallbackTime, type: 'workspace_created', serverSession, workspaceId: `w-${id}`, data: {} });
+	}
+	const state = { bridgeId: 'bridge-a', machine: 'Local', serverSession: 'C', herdrEvents };
+	await writeFile(stateFile, JSON.stringify({ version: 1, ...state, journal: {}, transcripts: {}, historyLinks: {}, hookSessions: {}, notificationEventIds: [] }));
+	const batches = [];
+	await syncHerdrEventJournal({
+		state, context: { serverSession: 'C' }, base: 'http://127.0.0.1', token: 'test-token',
+		request: async (_route, options) => { batches.push(options.body); return { acceptedCursor: options.body.cursor, added: options.body.events.length }; },
+	});
+	assert.deepEqual(batches.map(batch => [batch.serverSession, batch.cursor, batch.events.map(event => event.id)]), [
+		['A', 1, ['a1']], ['B', 2, ['b2']], ['A', 3, ['a3']],
+	]);
+});
+
+test('Herdr subscriptions omit output and focus triggers and include each current pane status', () => {
+	const subscriptions = buildHerdrSubscriptions(['w1:p1', 'w1:p2', 'w1:p1']);
+	assert.equal(subscriptions.some(item => item.type === 'pane.output_matched' || item.type === 'pane.focused' || item.type === 'workspace_focused' || item.type === 'tab_focused'), false);
+	assert.equal(subscriptions.filter(item => item.type === 'pane.agent_status_changed').length, 2);
+	assert.ok(subscriptions.some(item => item.type === 'pane.created'));
+	assert.ok(subscriptions.some(item => item.type === 'pane.updated'));
+	assert.ok(subscriptions.some(item => item.type === 'layout.updated'));
+});
+
+test('Herdr event stream framing handles split frames and preserves a partial line', () => {
+	const first = parseHerdrFrames('', '{"id":"sub","result":{"type":"subscription_started"}}\n{"event"');
+	assert.equal(first.messages.length, 1);
+	const next = parseHerdrFrames(first.buffer, ':"pane_created","data":{"type":"pane_created"}}\n');
+	assert.equal(next.messages[0].event, 'pane_created');
+});
+
+test('event-driven capture debounces inventory refresh and resubscribes after new panes', async () => {
+	const controller = new AbortController();
+	const subscriptions = [];
+	const captured = [];
+	let cycles = 0;
+	let polls = 0;
+	const done = runEventDriven({
+		runCycle: async () => { cycles++; },
+		pollCycle: async () => { polls++; },
+		getPaneIds: async () => [cycles > 0 ? 'w1:p2' : 'w1:p1'],
+		subscribe: options => {
+			subscriptions.push(options);
+			return { close() {} };
+		},
+		appendEvent: async event => captured.push(event.type),
+		signal: controller.signal,
+		debounceMs: 2,
+		reconcileMs: 60_000,
+		pollMs: 20,
+		sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+	});
+	await new Promise(resolve => setTimeout(resolve, 10));
+	subscriptions[0].onEvent({ id: 'pane-new', type: 'pane_created' });
+	await new Promise(resolve => setTimeout(resolve, 150));
+	controller.abort();
+	await done;
+	assert.deepEqual(captured, ['pane_created']);
+	assert.ok(cycles >= 2);
+	assert.ok(polls >= 1, 'command polling stays independent of full inventory reconciliation');
+	assert.ok(subscriptions.some(item => item.paneIds.includes('w1:p2')));
+});
+
+test('pane label is preferred for the tracked session title', async () => {
+	const identity = { terminalId: 'term', sessionId: 'sid', paneId: 'w1:p1', agent: 'codex' };
+	const context = fixtureContext(identity);
+	context.snapshot.panes[0].label = 'Todos work label';
+	context.snapshot.panes[0].terminal_title_stripped = 'shell title';
+	const inventory = await buildInventory({
+		state: { bridgeId: 'bridge', machine: 'Local', transcripts: {}, hookSessions: {}, historyLinks: {}, verifiedPaneIdentities: {} },
+		context,
+		getProcessIdentity: async () => null,
+		resolveTranscript: async () => null,
+		resolveResumeHook: async () => null,
+	});
+	assert.equal(inventory[0].title, 'Todos work label');
+});
 
 function codexRecord(ordinal, id, role, text, timestamp = fallbackTime) {
 	return JSON.stringify({

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { boardColumns, initialBoardSelection, WORK_BOARD_LABELS, belongsToColumn } from '../src/lib/board-columns';
 import { askDisabledReason, canAskSession, canTargetSession, includeDoneForWorkFilter, newWorkRequestId, parseWorkFilter, reuseRequestAttempt, targetDisabledReason, visibleWorkSessions, workFilterStorageKey } from '../src/lib/work-helpers';
+import { isActivityCursorAhead, parseActivityCursor, sourceJournalGapMessage, workActivityReviewKey } from '../src/lib/work-activity';
 
 const connected = {
   connected: true,
@@ -31,6 +32,15 @@ assert.equal(initialBoardSelection(true, null, stages.slice(1)), null, 'Work lan
 assert.deepEqual(initialBoardSelection(false, null, stages), ['workflow:todo', 'workflow:doing', 'workflow:done'], 'other rooms keep the normal board lanes');
 assert.equal(workFilterStorageKey('account-1', 'room-a') === workFilterStorageKey('account-2', 'room-a'), false, 'Work filters are separated by account');
 assert.equal(workFilterStorageKey('account-1', 'room-a') === workFilterStorageKey('account-1', 'room-b'), false, 'Work filters are separated by room');
+assert.notEqual(workActivityReviewKey('account-1', 'room-a'), workActivityReviewKey('account-2', 'room-a'), 'review cursors are separated by account');
+assert.notEqual(workActivityReviewKey('account-1', 'room-a'), workActivityReviewKey('account-1', 'room-b'), 'review cursors are separated by room');
+assert.equal(parseActivityCursor('81'), 81);
+assert.equal(parseActivityCursor('invalid'), 0);
+assert.equal(parseActivityCursor('9007199254740992'), 0, 'unsafe cursors are ignored');
+assert.equal(isActivityCursorAhead('activity_cursor_ahead'), true, 'only the typed server cursor error enables the explicit reset action');
+assert.equal(isActivityCursorAhead('invalid_input'), false, 'other activity errors never offer a review reset');
+assert.match(sourceJournalGapMessage({ count: 2, fromCursor: 4, toCursor: 5, activityCursor: 9 }) || '', /recorded 2 dropped events, spanning source cursors 4–5/);
+assert.equal(sourceJournalGapMessage(null), null);
 assert.deepEqual(parseWorkFilter('[]'), [], 'an empty saved Work selection remains intentional');
 assert.equal(parseWorkFilter('invalid'), null, 'malformed saved filters are ignored');
 assert.equal(includeDoneForWorkFilter(true, true, 'unread'), true, 'Unread includes matching Done sessions in Notes');

@@ -108,6 +108,15 @@ try {
 	expectWorkError(() => sync(work, 'bridge-a', [session('source-1', [event('r2', 'reply', 'changed content')])]), 409, 'event_conflict');
 	assert.equal(work.conversation(first.cardId).events.length, 7, 'a rejected sync does not partially mutate stored state');
 
+	const imageCompatibility = createWorkStore({ file: path.join(dir, 'legacy-image-compatibility.json'), now: () => now });
+	const legacyImageEvent = event('legacy-image', 'user', '<image name="fixture.png">\n</image>\nPlease review this screenshot.', now.toISOString());
+	const cleanImageEvent = event('legacy-image', 'user', '[image]\nPlease review this screenshot.', now.toISOString());
+	const imageBaseline = sync(imageCompatibility, 'image-bridge', [session('image-source', [legacyImageEvent])]).sessions[0];
+	const imageReplay = sync(imageCompatibility, 'image-bridge', [session('image-source', [cleanImageEvent])]);
+	assert.equal(imageReplay.eventsAdded.length, 0, 'legacy image markup and its new placeholder normalize as the same transcript event');
+	assert.equal(imageCompatibility.conversation(imageBaseline.cardId).events[0].text, legacyImageEvent.text, 'image compatibility preserves the stored transcript text');
+	expectWorkError(() => sync(imageCompatibility, 'image-bridge', [session('image-source', [event('legacy-image', 'user', '<image name="fixture.png">changed content</image>\nPlease review this screenshot.', now.toISOString())])]), 409, 'event_conflict');
+
 	const identityStoreFile = path.join(dir, 'identity-promotion.json');
 	const identityStore = () => createWorkStore({ file: identityStoreFile, now: () => now });
 	const identitySync = (target, sourceId, identity, events = []) => target.sync({

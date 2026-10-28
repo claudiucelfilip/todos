@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { activityFacts } from './work-activity.mjs';
 
 const VERSION = 1;
 const MAX_INCOMING_SESSIONS = 500;
@@ -14,8 +15,22 @@ const MAX_SYNC_BYTES = 16 * 1024 * 1024;
 const MAX_STORE_BYTES = 64 * 1024 * 1024;
 const MAX_TEXT = 20_000;
 const MAX_ID = 200;
+const MAX_ACTIVITY_ITEMS = 5_000;
+const MAX_ACTIVITY_IDS = 20_000;
+const MAX_ACTIVITY_SUMMARIES = 100;
+const MAX_ACTIVITY_TEXT = 4_000;
+const MAX_ACTIVITY_RANGE = 5_000;
+const MAX_ACTIVITY_PAGE = 500;
+const MAX_BRIDGE_SESSIONS = 1_000;
 const BRIDGE_ONLINE_MS = 120_000;
 const CLAIM_LEASE_MS = 60_000;
+const BRIDGE_ACTIVITY_TYPES = [
+	'workspace_created', 'workspace_renamed', 'workspace_closed',
+	'workspace_updated', 'workspace_metadata_updated', 'workspace_moved', 'workspace_reordered',
+	'tab_created', 'tab_renamed', 'tab_closed', 'tab_moved',
+	'layout_updated', 'pane_created', 'pane_updated', 'pane_closed', 'pane_moved', 'pane_exited', 'pane_agent_detected', 'pane_agent_status_changed',
+	'event_journal_gap',
+];
 
 export class WorkError extends Error {
 	constructor(status, code, message) {
@@ -97,6 +112,12 @@ function eventFingerprint(event, includeNeedsYou = true) {
 	const fields = { kind: event.kind, ...(includeNeedsYou ? { needsYou: event.needsYou } : {}), text: event.text, at: event.at, links: event.links };
 	return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
+function sameEventContent(left, right) {
+	const normalizeLegacyImage = (value) => value.replace(/<image(?:\s+[^>]*)?>\s*<\/image>/gi, '[image]');
+	return left.kind === right.kind && left.at === right.at
+		&& normalizeLegacyImage(left.text) === normalizeLegacyImage(right.text)
+		&& JSON.stringify(left.links || []) === JSON.stringify(right.links || []);
+}
 function fingerprintMatchesEvent(fingerprint, event) {
 	return fingerprint === eventFingerprint(event) || fingerprint === eventFingerprint(event, false);
 }
@@ -155,6 +176,89 @@ function normalizeEvent(input) {
 		at: iso(raw.at, 'event.at'),
 		links: normalizeLinks(raw.links),
 	};
+}
+
+function normalizeBridgeActivityEvent(input) {
+	const raw = object(input, 'activity event');
+	const allowed = ['id', 'at', 'type', 'workspaceId', 'tabId', 'paneId', 'terminalId', 'agent', 'sessionId', 'data'];
+	if (Object.keys(raw).some((key) => !allowed.includes(key))) fail(400, 'invalid_input', 'activity event contains unsupported fields');
+	const type = enumValue(raw.type, BRIDGE_ACTIVITY_TYPES, 'activity event type');
+	const data = object(raw.data ?? {}, 'activity event data');
+	const dataKeys = type === 'event_journal_gap' ? ['fromCursor', 'toCursor', 'count']
+		: type === 'pane_agent_status_changed' ? ['agentStatus']
+		: type === 'pane_moved' ? ['previousPaneId', 'previousTabId', 'previousWorkspaceId']
+		: type.startsWith('workspace_') || type.startsWith('tab_') || type === 'pane_updated' ? ['label'] : [];
+	if (Object.keys(data).some((key) => !dataKeys.includes(key))) fail(400, 'invalid_input', 'activity event data contains unsupported fields');
+	const cleanData = {};
+	for (const key of dataKeys) {
+		if (data[key] === undefined || data[key] === null) continue;
+		if (type === 'event_journal_gap') {
+			if (!Number.isSafeInteger(data[key]) || data[key] < 0) fail(400, 'invalid_input', `activity event data.${key} must be a non-negative integer`);
+			safeSet(cleanData, key, data[key]);
+		} else safeSet(cleanData, key, string(data[key], `activity event data.${key}`, 300));
+	}
+	if (type === 'event_journal_gap' && (!Number.isSafeInteger(cleanData.fromCursor) || !Number.isSafeInteger(cleanData.toCursor) || !Number.isSafeInteger(cleanData.count) || cleanData.toCursor < cleanData.fromCursor || cleanData.count < 1)) {
+		fail(400, 'invalid_input', 'event journal gap requires valid fromCursor, toCursor, and positive count');
+	}
+	const identity = {};
+	for (const key of ['workspaceId', 'tabId', 'paneId', 'terminalId', 'agent', 'sessionId']) {
+		if (raw[key] !== undefined && raw[key] !== null) safeSet(identity, key, string(raw[key], `activity event ${key}`, 200));
+	}
+	return { id: string(raw.id, 'activity event id', MAX_ID), at: iso(raw.at, 'activity event at'), type, identity, data: cleanData };
+}
+
+function activitySummary(item) {
+	if (item.type === 'transcript') return `${item.kind === 'user' ? 'User' : 'Assistant'}: ${item.text.slice(0, 500)}`;
+	if (item.type === 'state') return `${item.title} changed from ${item.fromState || 'unknown'} to ${item.toState}.`;
+	if (item.type === 'session') return `${item.title} was first seen as ${item.toState}.`;
+	if (item.type === 'rename') return `${item.title} context changed: ${item.changes.join(', ')}.`;
+	if (item.type === 'event_journal_gap') return `The local bridge journal dropped ${item.data.count} event${item.data.count === 1 ? '' : 's'} between source cursors ${item.data.fromCursor} and ${item.data.toCursor}; activity capture was incomplete.`;
+	const label = item.data?.label ? `: ${item.data.label}` : '';
+	const status = item.data?.agentStatus ? ` (${item.data.agentStatus})` : '';
+	return `${item.type.replaceAll('_', ' ')}${label}${status}.`;
+}
+
+function makeActivityEntry(data, entry, dedupeKey) {
+	if (own(data.activitySeen, dedupeKey)) return null;
+	const item = { cursor: ++data.activityCursor, ...entry, id: entry.id || dedupeKey };
+	item.summary ??= activitySummary(item);
+	data.activity.push(item);
+	if (data.activity.length > MAX_ACTIVITY_ITEMS) data.activity.splice(0, data.activity.length - MAX_ACTIVITY_ITEMS);
+	safeSet(data.activitySeen, dedupeKey, item.cursor);
+	const ids = Object.keys(data.activitySeen);
+	if (ids.length > MAX_ACTIVITY_IDS) {
+		ids.sort((a, b) => data.activitySeen[a] - data.activitySeen[b]);
+		for (const id of ids.slice(0, ids.length - MAX_ACTIVITY_IDS)) delete data.activitySeen[id];
+	}
+	return item;
+}
+
+function activityRange(data, { since, through = data.activityCursor, limit = MAX_ACTIVITY_ITEMS } = {}) {
+	if (!Number.isSafeInteger(since) || since < 0) fail(400, 'invalid_input', 'since must be a non-negative activity cursor');
+	if (since > data.activityCursor || (Number.isSafeInteger(through) && through > data.activityCursor)) fail(400, 'activity_cursor_ahead', 'Activity cursor is ahead of the current journal. Refresh the feed and choose a retained cursor.');
+	if (!Number.isSafeInteger(through) || through < since) fail(400, 'invalid_input', 'through must be an activity cursor between since and the current cursor');
+	if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_ACTIVITY_RANGE) fail(400, 'invalid_input', `limit must be between 1 and ${MAX_ACTIVITY_RANGE}`);
+	const firstCursor = data.activity[0]?.cursor ?? data.activityCursor + 1;
+	const retained = data.activity.filter((item) => item.cursor > since && item.cursor <= through);
+	const items = retained.slice(0, limit);
+	const gaps = retained.filter((item) => item.type === 'event_journal_gap');
+	const sourceJournalGap = gaps.length ? {
+		count: gaps.reduce((total, item) => total + item.data.count, 0),
+		fromCursor: Math.min(...gaps.map((item) => item.data.fromCursor)),
+		toCursor: Math.max(...gaps.map((item) => item.data.toCursor)),
+		activityCursor: gaps.at(-1).cursor,
+	} : null;
+	return {
+		since, through, cursor: data.activityCursor, firstCursor,
+		truncated: since < firstCursor - 1,
+		sourceJournalGap,
+		hasMore: retained.length > items.length,
+		items: clone(items),
+	};
+}
+
+function activityEvidenceKey(range) {
+	return createHash('sha256').update(JSON.stringify({ since: range.since, through: range.through, truncated: range.truncated, items: range.items })).digest('hex');
 }
 
 function normalizeSession(input) {
@@ -231,6 +335,21 @@ function normalizeLoaded(data) {
 		throw new Error('Unsupported or corrupt Work store file');
 	}
 	data.mergedCards ||= {};
+	data.activity ||= [];
+	data.activityCursor ??= data.activity.at(-1)?.cursor || 0;
+	data.activitySeen ||= {};
+	data.activitySummaries ||= {};
+	if (data.activity.length > MAX_ACTIVITY_ITEMS) data.activity.splice(0, data.activity.length - MAX_ACTIVITY_ITEMS);
+	const oldActivityIds = Object.keys(data.activitySeen);
+	if (oldActivityIds.length > MAX_ACTIVITY_IDS) {
+		oldActivityIds.sort((a, b) => data.activitySeen[a] - data.activitySeen[b]);
+		for (const id of oldActivityIds.slice(0, oldActivityIds.length - MAX_ACTIVITY_IDS)) delete data.activitySeen[id];
+	}
+	const oldSummaryKeys = Object.keys(data.activitySummaries);
+	if (oldSummaryKeys.length > MAX_ACTIVITY_SUMMARIES) {
+		oldSummaryKeys.sort((a, b) => Date.parse(data.activitySummaries[a].createdAt) - Date.parse(data.activitySummaries[b].createdAt));
+		for (const key of oldSummaryKeys.slice(0, oldSummaryKeys.length - MAX_ACTIVITY_SUMMARIES)) delete data.activitySummaries[key];
+	}
 	for (const card of Object.values(data.cards)) {
 		card.events ||= [];
 		card.latestUserMarker ??= card.events.filter((event) => event.kind === 'user').map(timelineMarker).reduce(latestMarker, null);
@@ -244,15 +363,44 @@ function normalizeLoaded(data) {
 		card.lastReplyAt = card.latestReplyMarker?.at ?? card.lastReplyAt ?? null;
 		card.eventAliases ||= {};
 	}
+	for (const connection of Object.values(data.connections)) {
+		const known = new Set([
+			...(Array.isArray(connection.knownServerSessions) ? connection.knownServerSessions : []),
+			connection.serverSession,
+			...Object.values(data.cards).filter((card) => card.bridgeId === connection.bridgeId).map((card) => card.serverSession),
+		].filter(Boolean));
+		connection.knownServerSessions = [...known].slice(-MAX_BRIDGE_SESSIONS);
+	}
+	if (!data.activityInitialized) {
+		const recent = Object.values(data.cards)
+			.filter((card) => !own(data.mergedCards, card.cardId))
+			.flatMap((card) => card.events.filter((event) => ['user', 'reply', 'attention'].includes(event.kind)).slice(-8)
+				.map((event) => ({ card, event })))
+			.sort((a, b) => a.event.seq - b.event.seq)
+			.slice(-MAX_ACTIVITY_ITEMS);
+		for (const { card, event } of recent) {
+			makeActivityEntry(data, {
+				id: `legacy:${card.cardId}:${event.id}`, at: event.at, type: 'transcript',
+				cardId: card.cardId, sourceId: card.sourceId, title: card.title, agent: card.agent,
+				workspace: card.workspace, tab: card.tab, kind: event.kind, needsYou: event.needsYou, text: event.text.slice(0, MAX_ACTIVITY_TEXT), links: clone(event.links || []),
+			}, `legacy:${card.cardId}:${event.id}`);
+		}
+		data.activityInitialized = true;
+	}
 	return data;
 }
 
 export function createWorkStore({ file, now = () => new Date() } = {}) {
 	if (typeof file !== 'string' || !file) throw new TypeError('file is required');
 	const clock = () => nowIso(now);
-	let data = { version: VERSION, updatedAt: clock(), nextSeq: 1, cards: {}, sourceOwners: {}, connections: {}, commands: {}, mergedCards: {} };
+	let data = { version: VERSION, updatedAt: clock(), nextSeq: 1, cards: {}, sourceOwners: {}, connections: {}, commands: {}, mergedCards: {}, activity: [], activityCursor: 0, activitySeen: {}, activitySummaries: {}, activityInitialized: true };
+	let persistActivityMigration = false;
 	if (fs.existsSync(file)) {
-		try { data = normalizeLoaded(JSON.parse(fs.readFileSync(file, 'utf8'))); }
+		try {
+			const loaded = JSON.parse(fs.readFileSync(file, 'utf8'));
+			persistActivityMigration = !loaded.activityInitialized;
+			data = normalizeLoaded(loaded);
+		}
 		catch (error) { throw new Error(`Unable to load Work store: ${error.message}`, { cause: error }); }
 	}
 
@@ -280,6 +428,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 			try { fs.unlinkSync(temp); } catch { /* Renamed or already removed. */ }
 		}
 	}
+	if (persistActivityMigration) persist();
 
 	function canonicalCardId(id) {
 		const seen = new Set();
@@ -308,7 +457,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 			if (own(fingerprints, eventId) && fingerprints[eventId] !== fingerprint) {
 				const targetEvent = target.events.find((item) => item.id === eventId);
 				const duplicateEvent = duplicate.events.find((item) => item.id === eventId);
-				if (!targetEvent || !duplicateEvent || eventFingerprint(targetEvent, false) !== eventFingerprint(duplicateEvent, false)
+				if (!targetEvent || !duplicateEvent || !sameEventContent(targetEvent, duplicateEvent)
 					|| !fingerprintMatchesEvent(fingerprints[eventId], targetEvent) || !fingerprintMatchesEvent(fingerprint, duplicateEvent)) {
 					fail(409, 'event_conflict', 'Duplicate Work cards contain conflicting event ids');
 				}
@@ -317,13 +466,12 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 		}
 		for (const event of duplicate.events) {
 			const current = eventsById.get(event.id);
-			if (current && (current.kind !== event.kind || current.text !== event.text || current.at !== event.at
-				|| JSON.stringify(current.links) !== JSON.stringify(event.links))) {
+			if (current && !sameEventContent(current, event)) {
 				fail(409, 'event_conflict', 'Duplicate Work cards contain conflicting event ids');
 			}
 			if (current) duplicateToTarget.set(event.id, current.id);
 			else {
-				const sameContent = targetContent.get(eventFingerprint(event, false));
+				const sameContent = targetContent.get(eventFingerprint(event, false)) || target.events.find((item) => sameEventContent(item, event));
 				if (sameContent) {
 					duplicateToTarget.set(event.id, sameContent.id);
 					safeSet(eventAliases, event.id, sameContent.id);
@@ -394,6 +542,32 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 		if (own(nextCards, duplicate.cardId)) delete nextCards[duplicate.cardId];
 		delete data.cards[duplicate.cardId];
 		return target;
+	}
+
+	function activityCardFor(bridgeId, event) {
+		const identity = event.identity;
+		if (!identity.agent) return null;
+		const candidates = Object.values(data.cards).filter((card) => card.bridgeId === bridgeId
+			&& card.agent === identity.agent
+			&& (identity.sessionId
+				? card.identity.sessionId === identity.sessionId
+				: identity.terminalId && identity.paneId && card.identity.terminalId === identity.terminalId && card.identity.paneId === identity.paneId)
+			&& (!identity.paneId || card.identity.paneId === identity.paneId)
+			&& (!identity.terminalId || card.identity.terminalId === identity.terminalId)
+			&& (!identity.workspaceId || card.workspaceId === identity.workspaceId)
+			&& (!identity.tabId || card.tabId === identity.tabId));
+		return candidates.length === 1 ? candidates[0] : null;
+	}
+
+	function activityContext(card) {
+		return card ? {
+			cardId: card.cardId, sourceId: card.sourceId, title: card.title, agent: card.agent,
+			workspace: card.workspace, tab: card.tab,
+		} : {};
+	}
+
+	function activityEntry({ id, at, type, card, ...fields }, dedupeKey) {
+		return makeActivityEntry(data, { id, at, type, ...activityContext(card), ...fields }, dedupeKey);
 	}
 
 	function getCard(id) {
@@ -554,6 +728,9 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 					const identityChanged = identityKey(card.identity) !== identityKey(incomingIdentity);
 					const serverSessionChanged = card.serverSession !== serverSession;
 					const isBaseline = isNew || (!card.eventBaselineCaptured && card.latestSeq === 0 && session.transcriptAvailable);
+					const previous = isNew ? null : {
+						state: card.state, title: card.title, workspace: card.workspace, tab: card.tab,
+					};
 					Object.assign(card, {
 						identity: clone(incomingIdentity), machine, serverSession,
 						workspaceId: session.workspaceId ?? null, workspace: session.workspace,
@@ -564,6 +741,14 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 					if (promoted || session.reconnectFromSourceId) card.sourceId = session.sourceId;
 					safeSet(data.sourceOwners, session.sourceId, { bridgeId, cardId: card.cardId });
 					seenCards.add(card.cardId);
+					if (!previous) {
+						activityEntry({ id: `session:${card.cardId}:${serverSession}`, at, type: 'session', card, toState: session.state }, `session:${card.cardId}:${serverSession}`);
+					} else if (previous.state !== session.state) {
+						activityEntry({ id: `state:${card.cardId}:${at}:${session.state}`, at, type: 'state', card, fromState: previous.state, toState: session.state }, `state:${card.cardId}:${at}:${session.state}`);
+					}
+					const changes = [];
+					for (const key of ['title', 'workspace', 'tab']) if (previous && previous[key] !== session[key]) changes.push(key);
+					if (changes.length) activityEntry({ id: `rename:${card.cardId}:${at}`, at, type: 'rename', card, changes }, `rename:${card.cardId}:${at}`);
 					if (identityChanged || serverSessionChanged || !session.connected || session.state === 'offline' || !session.askEnabled) {
 						for (const command of Object.values(data.commands)) {
 							const unsafeAsk = command.kind === 'ask' && !session.askEnabled;
@@ -579,15 +764,17 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 					}
 					const known = new Set(Object.keys(card.eventFingerprints));
 					const verifiedReconnect = Boolean(session.reconnectFromSourceId || promoted);
+					const baselineTail = new Set(session.events.filter((event) => ['user', 'reply', 'attention'].includes(event.kind)).slice(-8).map((event) => event.id));
 					for (const event of session.events) {
 						const fingerprint = eventFingerprint(event);
 						if (known.has(event.id)) {
-							if (card.eventFingerprints[event.id] === eventFingerprint(event, false)) {
+							const stored = card.events.find((item) => item.id === event.id);
+							if (stored && sameEventContent(stored, event) && fingerprintMatchesEvent(card.eventFingerprints[event.id], stored)) {
 								safeSet(card.eventFingerprints, event.id, fingerprint);
-								const stored = card.events.find((item) => item.id === event.id);
-								if (stored) { stored.needsYou = event.needsYou; applyTimelineMarker(card, stored); }
+								stored.needsYou = event.needsYou;
+								applyTimelineMarker(card, stored);
 							}
-							else if (card.eventFingerprints[event.id] !== fingerprint) fail(409, 'event_conflict', 'An event id was reused for different content');
+							else if (stored || card.eventFingerprints[event.id] !== fingerprint) fail(409, 'event_conflict', 'An event id was reused for different content');
 							continue;
 						}
 						if (verifiedReconnect) {
@@ -615,17 +802,28 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 						applyTimelineMarker(card, stored);
 						if (!isBaseline && ['reply', 'attention'].includes(event.kind)) card.unreadSeqs.push(stored.seq);
 						additions.push({ cardId: card.cardId, event: publicEvent(stored) });
+						if (!isBaseline || baselineTail.has(event.id)) {
+							activityEntry({ id: event.id, at: event.at, type: 'transcript', card, kind: event.kind, needsYou: event.needsYou, text: event.text.slice(0, MAX_ACTIVITY_TEXT), links: clone(event.links) }, `work:${bridgeId}:${serverSession}:${card.cardId}:${event.id}`);
+						}
 					}
 					if (card.events.length > MAX_RETAINED_EVENTS) card.events.splice(0, card.events.length - MAX_RETAINED_EVENTS);
 					if (isBaseline) { card.readThrough = card.latestSeq; card.unreadSeqs = []; }
 					if (session.transcriptAvailable) card.eventBaselineCaptured = true;
 				}
-				safeSet(data.connections, bridgeId, { bridgeId, machine, serverSession, lastSeenAt: at });
+				const priorConnection = own(data.connections, bridgeId) ? data.connections[bridgeId] : {};
+				const knownServerSessions = [...new Set([
+					...(Array.isArray(priorConnection.knownServerSessions) ? priorConnection.knownServerSessions : []), priorConnection.serverSession, serverSession,
+				].filter(Boolean))].slice(-MAX_BRIDGE_SESSIONS);
+				safeSet(data.connections, bridgeId, { ...priorConnection, bridgeId, machine, serverSession, knownServerSessions, lastSeenAt: at });
 				if (Object.keys(data.connections).length > MAX_CONNECTIONS) fail(503, 'capacity', 'Work bridge capacity is full');
 				Object.assign(data.cards, nextCards);
 				for (const card of Object.values(nextCards)) safeSet(data.sourceOwners, card.sourceId, { bridgeId, cardId: card.cardId });
 				for (const card of Object.values(data.cards)) {
 					if (card.bridgeId === bridgeId && !seenCards.has(card.cardId)) {
+						if (card.connected && card.state !== 'offline') activityEntry({
+							id: `state:${card.cardId}:${at}:offline`, at, type: 'state', card,
+							fromState: card.state, toState: 'offline',
+						}, `state:${card.cardId}:${at}:offline`);
 						card.connected = false;
 						card.state = 'offline';
 						card.updatedAt = at;
@@ -642,6 +840,75 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 				data = before;
 				throw error;
 			}
+		},
+
+		recordBridgeEvents(input) {
+			const raw = object(input, 'bridge activity batch');
+			if (Object.keys(raw).some((key) => !['bridgeId', 'machine', 'serverSession', 'cursor', 'events'].includes(key))) fail(400, 'invalid_input', 'bridge activity batch contains unsupported fields');
+			const bridgeId = normalizeBridgeId(raw.bridgeId);
+			const machine = string(raw.machine, 'machine', 200);
+			const serverSession = string(raw.serverSession, 'serverSession', 200);
+			if (!Number.isSafeInteger(raw.cursor) || raw.cursor < 0) fail(400, 'invalid_input', 'cursor must be a non-negative integer');
+			const events = boundedArray(raw.events, 'events', 100).map(normalizeBridgeActivityEvent);
+			const connection = own(data.connections, bridgeId) ? data.connections[bridgeId] : null;
+			if (!connection || connection.machine !== machine || !(connection.serverSession === serverSession || connection.knownServerSessions?.includes(serverSession))) {
+				fail(409, 'unknown_bridge_session', 'Activity belongs to a Herdr session not previously seen by this bridge');
+			}
+			if (raw.cursor < (connection.eventCursor || 0)) fail(409, 'stale_activity_cursor', 'Activity cursor moved backwards');
+			const before = clone(data);
+			try {
+				let added = 0;
+				for (const event of events) {
+					const card = activityCardFor(bridgeId, event);
+					const identity = Object.keys(event.identity).length ? { identity: event.identity } : {};
+					const item = activityEntry({
+						id: event.id, at: event.at, type: event.type, card,
+						...identity, data: event.data,
+					}, `bridge:${bridgeId}:${serverSession}:${event.id}`);
+					if (item) added++;
+				}
+				connection.eventCursor = raw.cursor;
+				persist();
+				return { acceptedCursor: raw.cursor, added, activityCursor: data.activityCursor };
+			} catch (error) {
+				data = before;
+				throw error;
+			}
+		},
+
+		activity({ since, through, limit } = {}) {
+			const pageLimit = limit ?? 100;
+			if (!Number.isSafeInteger(pageLimit) || pageLimit < 1 || pageLimit > MAX_ACTIVITY_PAGE) fail(400, 'invalid_input', `limit must be between 1 and ${MAX_ACTIVITY_PAGE}`);
+			return activityRange(data, { since, through, limit: pageLimit });
+		},
+
+		catchup({ since, through } = {}) {
+			if (through === undefined) fail(400, 'invalid_input', 'through is required for a pinned catch-up range');
+			const range = activityRange(data, { since, through, limit: MAX_ACTIVITY_RANGE });
+			const evidenceKey = activityEvidenceKey(range);
+			const totalSessions = new Set(range.items.flatMap((item) => item.cardId ? [item.cardId] : [])).size;
+			const aiEligibleCount = range.items.filter((item) => item.type === 'transcript' || item.type === 'state').length;
+			return { ...range, totalItems: range.items.length, totalSessions, aiEligibleCount, items: range.items.slice(-100), itemsTruncated: range.items.length > 100, facts: activityFacts(range), evidenceKey };
+		},
+
+		getCatchupSummary(evidenceKey) {
+			const key = string(evidenceKey, 'evidenceKey', 100);
+			return own(data.activitySummaries, key) ? data.activitySummaries[key].summary : null;
+		},
+
+		cacheCatchupSummary({ since, through, evidenceKey, summary }) {
+			const key = string(evidenceKey, 'evidenceKey', 100);
+			const clean = string(summary, 'summary', 1_600);
+			const current = activityRange(data, { since, through, limit: MAX_ACTIVITY_RANGE });
+			if (activityEvidenceKey(current) !== key) return false;
+			safeSet(data.activitySummaries, key, { since, through, evidenceKey: key, summary: clean, createdAt: clock() });
+			const keys = Object.keys(data.activitySummaries);
+			if (keys.length > MAX_ACTIVITY_SUMMARIES) {
+				keys.sort((a, b) => Date.parse(data.activitySummaries[a].createdAt) - Date.parse(data.activitySummaries[b].createdAt));
+				for (const expired of keys.slice(0, keys.length - MAX_ACTIVITY_SUMMARIES)) delete data.activitySummaries[expired];
+			}
+			persist();
+			return true;
 		},
 
 		overview() {

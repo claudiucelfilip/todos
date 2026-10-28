@@ -3,6 +3,7 @@ import { useStore } from '../hooks/useStore';
 import { canAskSession, reuseRequestAttempt, targetDisabledReason, visibleWorkSessions, type RequestAttempt } from '../lib/work-helpers';
 import { useWork } from '../lib/work';
 import ActivityToolbar from './ActivityToolbar';
+import WorkActivity from './WorkActivity';
 
 const FILTERS = [
   { id: 'all', label: 'All' },
@@ -63,5 +64,6 @@ export default function WorkToolbar() {
     status={!work.bridgeOnline ? 'Connections offline' : undefined}
     error={error || work.error}
     message={message}
+    activitySummary={<WorkActivity />}
   />;
 }
