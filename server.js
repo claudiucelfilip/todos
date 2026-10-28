@@ -82,6 +82,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { accountStore } from './shared/accounts.mjs';
 import { createWorkStore, WorkError } from './shared/work-store.mjs';
 import { WORK_STAGES, workLabels, projectWorkCard } from './shared/work-board.mjs';
+import { planWorkPending } from './shared/work-pending.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(__dirname, 'dist');
@@ -554,6 +555,7 @@ async function workRoute(req, url, json) {
       if (p === '/kanban/work/bridge/sync') {
         const result = workStore.sync(body);
         projectWorkSessions(result.sessions);
+        void checkWorkPending();
         return json({ ok: true, ...result });
       }
       const methods = {
@@ -898,6 +900,45 @@ async function sendNtfy({ title, body, click, link }) {
     signal: AbortSignal.timeout(10000),
   });
   if (!res.ok) throw new Error(`ntfy answered ${res.status}`);
+}
+
+const WORK_PENDING_FILE = path.join(DATA_DIR, 'work-pending-notifications.json');
+let workPendingState = (() => {
+  try { return JSON.parse(fs.readFileSync(WORK_PENDING_FILE, 'utf8')); }
+  catch { return {}; }
+})();
+let checkingWorkPending = false;
+function saveWorkPending() {
+  const temp = `${WORK_PENDING_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(workPendingState), { mode: 0o600 });
+  fs.renameSync(temp, WORK_PENDING_FILE);
+}
+
+async function checkWorkPending() {
+  if (!workStore || checkingWorkPending) return;
+  checkingWorkPending = true;
+  try {
+    const sessions = workStore.overview().sessions;
+    const cards = roomContext.run(WORK_ROOM.id, () => ({ ...kb.state.cards }));
+    const now = Date.now();
+    const { next, due } = planWorkPending(sessions, cards, workPendingState, now);
+    workPendingState = next;
+    saveWorkPending();
+    if (due.length) {
+      const click = `${APP_URL}/?room=${encodeURIComponent(WORK_ROOM.id)}#card/${encodeURIComponent(due[0].cardId)}`;
+      await roomContext.run('personal', () => sendNtfy({
+        title: due.length === 1 ? 'Agent work waiting for you' : `${due.length} agent discussions waiting`,
+        body: due.length === 1 ? 'An agent finished, and its reply is still unread.' : 'Finished agent replies are still unread in Work.',
+        click,
+      }));
+      for (const session of due) workPendingState[session.cardId].lastSentAt = now;
+      saveWorkPending();
+    }
+  } catch (error) {
+    console.error(`Work pending notification check failed: ${error.message}`);
+  } finally {
+    checkingWorkPending = false;
+  }
 }
 
 // Precise delivery: one timer per reminder due before the next tick.
@@ -2449,6 +2490,7 @@ async function handleRequest(req, res) {
 }
 
 setInterval(() => void checkAllReminders(), REMINDER_TICK_MS).unref();
+setInterval(() => void checkWorkPending(), 60000).unref();
 
 function collectAllFiles() {
   roomContext.run('personal', collectFiles);
@@ -2468,6 +2510,7 @@ if (WORK_ROOM) projectWorkSessions(workStore.overview().sessions);
 
 server.listen(PORT, '0.0.0.0', () => {
   void checkAllReminders(); // once on start: sends what was missed while down (< 12 h late)
+  void checkWorkPending();
   // eslint-disable-next-line no-console
   console.log(`todos backend listening on 0.0.0.0:${PORT} (token: ${API_TOKEN ? 'on' : 'off'}, login: ${TODOS_USER ? 'on' : 'off'})`);
 });
