@@ -150,6 +150,7 @@ test('install writes only fixture files with mode 0600, backs up existing user c
 	assert.equal((await readFile(plan.paths.copiedBridge, 'utf8')).includes('registerHookFromStdin'), true);
 	assert.equal((await readFile(plan.paths.copiedTranscript, 'utf8')).length > 0, true);
 	assert.equal((await readFile(plan.paths.copiedEvents, 'utf8')).includes('events.subscribe'), true);
+	assert.equal((await readFile(plan.paths.copiedRestore, 'utf8')).includes('inspectResumeTranscript'), true);
 	assert.ok((await readdir(path.dirname(hooksPath))).some((name) => name.startsWith('hooks.json.backup-')));
 	assert.ok((await readdir(path.dirname(plistPath))).some((name) => name.startsWith('org.clawdiu.todos-work-bridge.plist.backup-')));
 	assert.ok(JSON.parse(await readFile(hooksPath, 'utf8')).hooks.Other);

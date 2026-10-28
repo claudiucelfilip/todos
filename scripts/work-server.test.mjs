@@ -90,6 +90,7 @@ test('Work API owns a private room and preserves routing, read-through and norma
   const session = {
     sourceId: 'local:discussion-1', title: 'Investigate page rendering', agent: 'codex',
     workspaceId: 'w1', workspace: 'Website', tabId: 'w1:t1', tab: 'Rendering', state: 'idle',
+    historyWindow: 'recent',
     identity: { paneId: 'w1:p1', terminalId: 'term-1', sessionId: 'discussion-1', agent: 'codex' },
     connected: true, transcriptAvailable: true, askEnabled: true,
     events: [{ id: 'first', kind: 'reply', text: 'Initial context.', at: '2026-10-26T09:00:00Z' }],
@@ -128,12 +129,21 @@ test('Work API owns a private room and preserves routing, read-through and norma
   const command = (await bridge('commands?bridgeId=local')).data.commands[0];
   assert.equal(command.sourceId, session.sourceId);
   assert.equal(command.identity.agent, 'codex');
+  const focusedOpen = await call('/kanban/work/open', { cookie: memberCookie, body: { id, requestId: 'open-focus', mode: 'focus' } });
+  assert.equal(focusedOpen.status, 200);
+  assert.equal(focusedOpen.data.mode, 'focus');
+  const focusCommand = (await bridge('commands?bridgeId=local')).data.commands.find(item => item.requestId === 'open-focus');
+  assert.equal(focusCommand.mode, 'focus');
+  assert.equal(focusCommand.title, session.title);
+  assert.equal((await bridge('claim', { bridgeId: 'local', requestId: 'open-focus' })).status, 200);
+  assert.equal((await bridge('result', { bridgeId: 'local', requestId: 'open-focus', status: 'sent', outcome: 'focused' })).status, 200);
   const claim = await bridge('claim', { bridgeId: 'local', requestId: 'ask-1' });
   assert.equal(claim.status, 200);
   assert.equal((await bridge('result', { bridgeId: 'local', requestId: 'ask-1', status: 'sent' })).status, 200);
   assert.equal((await bridge('commands?bridgeId=local')).data.commands.length, 0);
   const conv = (await call('/kanban/work/conversation?id=' + id, { cookie: memberCookie })).data;
   assert.equal(conv.commands[0].status, 'sent');
+  assert.equal(conv.commands.find(item => item.requestId === 'open-focus').outcome, 'focused');
   assert.equal(conv.events.at(-1).text, 'Another result.');
   await sync({ ...syncBody, sessions: [] });
   assert.equal((await call('/kanban/work', { cookie: memberCookie })).data.sessions[0].state, 'offline');
@@ -160,7 +170,6 @@ test('Work API owns a private room and preserves routing, read-through and norma
   assert.equal(recovered.events.at(-1).text, 'Original discussion context.');
   assert.equal(recovered.session.unread, 1);
   assert.equal(recovered.session.connected, false);
-
   const syncMany = sessions => sync({ ...syncBody, sessions });
   const duplicateSource = 'local:native-duplicate';
   const duplicateReply = { id: 'native-result', kind: 'reply', text: 'A new native result.', at: '2026-10-26T08:01:00Z' };
@@ -209,4 +218,33 @@ test('Work API owns a private room and preserves routing, read-through and norma
   const healedDuplicate = healedCards.find(item => item.id === duplicateId);
   assert.ok(healedDuplicate.archivedAt, 'startup projection repairs a duplicate that was unarchived after sidecar merge');
   assert.equal(healedDuplicate.notes, 'Keep this duplicate note.');
+
+  const resumeSession = {
+    ...session, sourceId: 'local:resume-discussion', title: 'Saved resume discussion',
+    identity: { paneId: 'resume-pane', terminalId: 'resume-terminal', sessionId: 'resume-session-2', agent: 'codex' },
+    state: 'idle', connected: true, askEnabled: true, events: [],
+  };
+  assert.equal((await syncMany([resumeSession])).status, 200);
+  const resumeCardId = (await call('/kanban/work', { cookie: memberCookie })).data.sessions.find(item => item.sourceId === resumeSession.sourceId).cardId;
+  const offlineResumeSession = { ...resumeSession, state: 'offline', connected: false, askEnabled: false, resumeEnabled: true };
+  assert.equal((await syncMany([offlineResumeSession])).status, 200);
+  const resumeWork = (await call('/kanban/work', { cookie: memberCookie })).data;
+  const resumeView = resumeWork.sessions.find(item => item.cardId === resumeCardId);
+  assert.equal(resumeView.openMode, 'resume');
+  assert.equal(resumeView.connected, false);
+  const historyWithResume = await bridge('history-targets?bridgeId=local');
+  assert.ok(historyWithResume.data.resumeTargets.some(item => item.identity.sessionId === 'resume-session-2'));
+  const savedResumeTarget = historyWithResume.data.resumeTargets.find(item => item.identity.sessionId === 'resume-session-2');
+  assert.equal(savedResumeTarget.transcriptAvailable, true);
+  assert.equal(savedResumeTarget.title, 'Saved resume discussion');
+  assert.equal(savedResumeTarget.historyWindow, 'recent');
+  const resumeRequest = await call('/kanban/work/open', { cookie: memberCookie, body: { id: resumeCardId, requestId: 'open-resume', mode: 'resume' } });
+  assert.equal(resumeRequest.status, 200);
+  const resumeCommand = (await bridge('commands?bridgeId=local')).data.commands.find(item => item.requestId === 'open-resume');
+  assert.equal(resumeCommand.mode, 'resume');
+  assert.equal(resumeCommand.identity.sessionId, 'resume-session-2');
+  assert.equal((await bridge('claim', { bridgeId: 'local', requestId: 'open-resume' })).status, 200);
+  assert.equal((await bridge('result', { bridgeId: 'local', requestId: 'open-resume', status: 'sent', outcome: 'resumed' })).status, 200);
+  const resumeConversation = (await call('/kanban/work/conversation?id=' + resumeCardId, { cookie: memberCookie })).data;
+  assert.equal(resumeConversation.commands.find(item => item.requestId === 'open-resume').outcome, 'resumed');
 });

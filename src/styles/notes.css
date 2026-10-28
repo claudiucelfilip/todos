@@ -505,6 +505,14 @@ span.ring6-btn {
   white-space: nowrap;
   overflow: hidden;
 }
+.note-foot:has(.work-card-state) {
+  height: auto;
+  min-height: 20px;
+  flex-wrap: wrap;
+  row-gap: 4px;
+  overflow: visible;
+  white-space: normal;
+}
 .note-link {
   color: var(--accent);
   text-decoration: none;

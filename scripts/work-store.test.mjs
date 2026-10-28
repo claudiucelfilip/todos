@@ -417,6 +417,95 @@ try {
 	assert.deepEqual(work.cancel({ requestId: cancellableCheck.requestId }), { requestId: cancellableCheck.requestId, status: 'cancelled' });
 	assert.deepEqual(work.cancel({ requestId: cancellableCheck.requestId }), { requestId: cancellableCheck.requestId, status: 'cancelled' });
 
+	const resumeOpenFile = path.join(dir, 'resume-open.json');
+	const resumeOpenStore = () => createWorkStore({ file: resumeOpenFile, now: () => now });
+	let resumeOpen = resumeOpenStore();
+	const nativeOffline = session('native-resume-source', [], {
+		identity: { paneId: 'closed-pane', terminalId: 'closed-terminal', sessionId: 'verified-session-uuid', agent: 'codex' },
+		state: 'offline', connected: false, askEnabled: false, transcriptAvailable: true,
+		resumeEnabled: true, resumeDisabledReason: null,
+	});
+	const resumeTarget = sync(resumeOpen, 'resume-bridge', [nativeOffline]).sessions[0];
+	assert.equal(resumeTarget.connected, false, 'resume capability does not mark a saved session connected');
+	assert.equal(resumeTarget.openMode, 'resume');
+	assert.equal(resumeTarget.openEnabled, true);
+	const savedResumeTarget = resumeOpen.bridgeResumeTargets('resume-bridge')[0];
+	assert.equal(savedResumeTarget.identity.sessionId, 'verified-session-uuid');
+	assert.equal(savedResumeTarget.transcriptAvailable, true, 'resume capability targets distinguish transcript-backed saved cards from missing-history recovery');
+	assert.equal(savedResumeTarget.title, nativeOffline.title);
+	assert.equal(savedResumeTarget.historyWindow, 'recent');
+	const capabilityRefresh = sync(resumeOpen, 'resume-bridge', [{
+		...savedResumeTarget, state: 'offline', connected: false, askEnabled: false,
+		resumeEnabled: true, events: [],
+	}]).sessions[0];
+	assert.equal(capabilityRefresh.title, nativeOffline.title, 'resume capability refresh preserves the saved human title');
+	assert.equal(capabilityRefresh.historyWindow, 'recent');
+	const resumeQueued = resumeOpen.open({ id: resumeTarget.cardId, requestId: 'resume-open', mode: 'resume' });
+	assert.deepEqual(resumeQueued, { requestId: 'resume-open', status: 'queued', mode: 'resume' });
+	assert.deepEqual(resumeOpen.open({ id: resumeTarget.cardId, requestId: 'resume-open' }), resumeQueued, 'replaying the same resume request is idempotent');
+	expectWorkError(() => resumeOpen.open({ id: resumeTarget.cardId, requestId: 'resume-open-duplicate', mode: 'resume' }), 409, 'resume_pending');
+	const resumeCommand = resumeOpen.commands('resume-bridge').commands[0];
+	assert.equal(resumeCommand.mode, 'resume');
+	assert.equal(resumeCommand.workspace, nativeOffline.workspace);
+	const claimedResume = resumeOpen.claim({ requestId: 'resume-open', bridgeId: 'resume-bridge' });
+	assert.equal(claimedResume.command.mode, 'resume');
+	const restoredPane = { ...nativeOffline, identity: { ...nativeOffline.identity, paneId: 'restored-pane', terminalId: 'restored-terminal', processId: 'new-process' }, state: 'idle', connected: true, resumeEnabled: false };
+	sync(resumeOpen, 'resume-bridge', [restoredPane]);
+	assert.equal(resumeOpen.conversation(resumeTarget.cardId).commands[0].status, 'claimed', 'verified native resume survives the expected pane/process replacement');
+	assert.equal(resumeOpen.claim({ requestId: 'resume-open', bridgeId: 'resume-bridge' }).command.status, 'claimed', 'claimed resume can renew against its exact native session in the restored pane');
+	assert.deepEqual(resumeOpen.result({ requestId: 'resume-open', bridgeId: 'resume-bridge', status: 'sent', outcome: 'focused' }), { requestId: 'resume-open', status: 'sent', outcome: 'focused' }, 'bridge may confirm that the exact session was already live');
+	resumeOpen = resumeOpenStore();
+	assert.equal(resumeOpen.conversation(resumeTarget.cardId).commands[0].outcome, 'focused', 'resume outcome persists after restart');
+	assert.deepEqual(resumeOpen.result({ requestId: 'resume-open', bridgeId: 'resume-bridge', status: 'sent', outcome: 'focused' }), { requestId: 'resume-open', status: 'sent', outcome: 'focused' });
+	assert.equal(resumeOpen.open({ id: resumeTarget.cardId, requestId: 'focus-after-resume' }).mode, 'focus', 'a completed resume can be followed by a normal focus action');
+
+	sync(resumeOpen, 'resume-bridge', [nativeOffline]);
+	const staleResume = resumeOpen.open({ id: resumeTarget.cardId, requestId: 'resume-stale', mode: 'resume' });
+	assert.equal(staleResume.status, 'queued');
+	sync(resumeOpen, 'resume-bridge', [nativeOffline], { serverSession: 'replacement-herdr-session' });
+	assert.equal(resumeOpen.conversation(resumeTarget.cardId).commands.find((command) => command.requestId === 'resume-stale').status, 'failed', 'a Herdr server-session replacement invalidates queued resume commands');
+	assert.equal(resumeOpen.commands('resume-bridge').commands.some((command) => command.requestId === 'resume-stale'), false);
+	const unverifiedOffline = sync(resumeOpen, 'resume-bridge', [session('native-resume-source', [], {
+		...nativeOffline, resumeEnabled: false, resumeDisabledReason: 'No exact local transcript match.',
+	})], { serverSession: 'replacement-herdr-session' }).sessions[0];
+	assert.equal(unverifiedOffline.openEnabled, false);
+	assert.equal(unverifiedOffline.openDisabledReason, 'No exact local transcript match.');
+	expectWorkError(() => resumeOpen.open({ id: resumeTarget.cardId, requestId: 'resume-unverified', mode: 'resume' }), 409, 'unsafe_target');
+	const verifiedAgain = sync(resumeOpen, 'resume-bridge', [nativeOffline], { serverSession: 'replacement-herdr-session' }).sessions[0];
+	assert.equal(verifiedAgain.openMode, 'resume');
+	resumeOpen.open({ id: resumeTarget.cardId, requestId: 'resume-unknown', mode: 'resume' });
+	resumeOpen.claim({ requestId: 'resume-unknown', bridgeId: 'resume-bridge' });
+	resumeOpen.result({ requestId: 'resume-unknown', bridgeId: 'resume-bridge', status: 'unknown', error: 'Herdr did not confirm whether it opened the session.' });
+	assert.equal(resumeOpen.commands('resume-bridge').commands.some((command) => command.requestId === 'resume-unknown'), false, 'unknown resume delivery is never replayed to the bridge');
+	assert.equal(resumeOpen.overview().sessions[0].latestOpenRequest.status, 'unknown');
+	assert.match(resumeOpen.overview().sessions[0].openDisabledReason, /Herdr did not confirm/);
+	expectWorkError(() => resumeOpen.open({ id: resumeTarget.cardId, requestId: 'resume-after-unknown', mode: 'resume' }), 409, 'resume_pending');
+	sync(resumeOpen, 'resume-bridge', [{ ...nativeOffline, identity: { ...nativeOffline.identity, paneId: 'late-restored-pane' }, state: 'idle', connected: true, resumeEnabled: false }], { serverSession: 'replacement-herdr-session' });
+	assert.equal(resumeOpen.overview().sessions[0].openMode, 'focus', 'a later exact native session appearance resolves the pending resume gate');
+
+	const activeMergeFile = path.join(dir, 'active-native-wins.json');
+	const activeMerge = createWorkStore({ file: activeMergeFile, now: () => now });
+	const activeIdentity = { paneId: 'old-pane', terminalId: 'old-terminal', sessionId: 'shared-native-session', agent: 'codex' };
+	const oldSource = session('old-offline-source', [event('saved-user', 'user', 'Saved request.'), event('saved-reply', 'reply', 'Saved answer.')], {
+		identity: activeIdentity, state: 'offline', connected: false, askEnabled: false,
+	});
+	const oldCard = sync(activeMerge, 'active-bridge', [oldSource]).sessions[0];
+	const liveSource = session('new-live-source', [], {
+		identity: { ...activeIdentity, paneId: 'new-pane', terminalId: 'new-terminal', processId: 'new-process' },
+		state: 'idle', connected: true,
+	});
+	const staleOffline = { ...oldSource, events: [], resumeEnabled: true };
+	const activeMergeResult = activeMerge.sync({
+		bridgeId: 'active-bridge', machine: 'desk', serverSession: 'server-active-bridge', completeInventory: true,
+		sessions: [staleOffline, liveSource],
+	});
+	assert.equal(activeMergeResult.sessions[0].cardId, oldCard.cardId);
+	assert.equal(activeMergeResult.sessions[1].cardId, oldCard.cardId);
+	assert.equal(activeMerge.overview().sessions.length, 1);
+	assert.equal(activeMerge.overview().sessions[0].connected, true, 'a stale offline resume row cannot overwrite a live exact native session');
+	assert.equal(activeMerge.overview().sessions[0].identity.paneId, 'new-pane');
+	assert.equal(activeMerge.conversation(oldCard.cardId).events.length, 2, 'skipping the stale offline row preserves the saved transcript');
+
 	const other = sync(work, 'bridge-b', [session('source-2')]).sessions[0];
 	const bridgeACommands = work.commands('bridge-a').commands;
 	assert.equal(bridgeACommands.some((command) => command.cardId === other.cardId), false, 'bridges receive only their own commands');

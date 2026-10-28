@@ -24,6 +24,7 @@ import { useListFlip } from '../lib/flip';
 import { edgeScroll } from '../lib/input';
 import { useWork } from '../lib/work';
 import { includeDoneForWorkFilter } from '../lib/work-helpers';
+import { WorkCardStatus } from './WorkPanel';
 
 interface Props {
   query: string;
@@ -80,6 +81,10 @@ export default function NotesView({ query, openCardId, selectedId, onSelect, onO
       return inGrid(c) && notesFilterMatches && work.passesFilter(c.id);
     })),
     [store.cards, store.notesFilter, store.labels, work.passesFilter, work.roomWork, work.filter],
+  );
+  const workCardIds = useMemo(
+    () => new Set(work.roomWork ? work.sessions.map((session) => session.cardId) : []),
+    [work.roomWork, work.sessions],
   );
   const shown = q ? all.filter((c) => searchMatches(c, query, store.labels)) : all;
 
@@ -406,6 +411,7 @@ export default function NotesView({ query, openCardId, selectedId, onSelect, onO
                 resizing={resize?.id === id}
                 onKeyDown={onKeyDown}
                 searchQuery={q || undefined}
+                workTracked={workCardIds.has(id)}
               />
             );
           })}
@@ -448,13 +454,14 @@ interface CardProps {
   faded?: boolean;
   ghost?: boolean;
   searchQuery?: string;
+  workTracked?: boolean;
   onOpen(id: string): void;
   onSelect?(id: string): void;
   onPointerDown?(e: React.PointerEvent, id: string): void;
   onKeyDown?(e: React.KeyboardEvent, c: Card): void;
 }
 
-const NoteCard = memo(function NoteCard({ card, size, rowSpan, displayHeight, position, resizing, onResize, cols, phone, open, selected, faded, ghost, onOpen, onSelect, onPointerDown, onKeyDown }: CardProps) {
+const NoteCard = memo(function NoteCard({ card, size, rowSpan, displayHeight, position, resizing, onResize, cols, phone, open, selected, faded, ghost, workTracked, onOpen, onSelect, onPointerDown, onKeyDown }: CardProps) {
   const labels = useLabels();
   const readOnly = useReadOnly();
   const touchUI = useTouchUI();
@@ -570,6 +577,7 @@ const NoteCard = memo(function NoteCard({ card, size, rowSpan, displayHeight, po
         {v.suggest && (
           <SuggestedPill label={v.suggest} className="note-suggest" onAccept={() => !readOnly && actions.acceptSuggestedLabel(card.id)} />
         )}
+        {workTracked && <WorkCardStatus cardId={card.id} readOnly={readOnly || !!ghost} />}
         <span className="note-spacer" />
         <span className="note-date">{size.w > 1 && v.via ? `${v.via} · ` : ''}{v.date}</span>
       </footer>

@@ -286,6 +286,8 @@ function normalizeSession(input) {
 		transcriptAvailable: bool(raw.transcriptAvailable, 'session.transcriptAvailable'),
 		askEnabled: bool(raw.askEnabled, 'session.askEnabled'),
 		askDisabledReason: optionalString(raw.askDisabledReason, 'session.askDisabledReason', 500),
+		resumeEnabled: raw.resumeEnabled === undefined ? false : bool(raw.resumeEnabled, 'session.resumeEnabled'),
+		resumeDisabledReason: optionalString(raw.resumeDisabledReason, 'session.resumeDisabledReason', 500),
 		historyWindow: raw.historyWindow == null ? undefined : enumValue(raw.historyWindow, ['recent'], 'session.historyWindow'),
 		events: boundedArray(raw.events, 'session.events', MAX_EVENTS_PER_SYNC).map(normalizeEvent),
 	};
@@ -301,6 +303,20 @@ function sessionView(store, card, at = store.updatedAt) {
 	const connection = own(store.connections, card.bridgeId) ? store.connections[card.bridgeId] : null;
 	const bridgeUp = online(connection, at);
 	const effectiveState = !bridgeUp || !card.connected ? 'offline' : card.state;
+	const safePane = Boolean(card.identity.paneId && card.identity.terminalId);
+	const currentResumeTarget = Boolean(bridgeUp && card.serverSession === connection.serverSession
+		&& card.resumeEnabled && card.identity.sessionId);
+	const pendingResume = Object.values(store.commands || {}).find((command) => command.cardId === card.cardId
+		&& command.kind === 'open' && command.mode === 'resume'
+		&& (['queued', 'claimed'].includes(command.state)
+			|| command.state === 'unknown' && !command.resumeObservedAt && !card.connected
+			|| command.state === 'sent' && ['focused', 'resumed'].includes(command.outcome) && !command.resumeObservedAt && !card.connected));
+	const latestOpenCommand = Object.values(store.commands || {}).reduce((latest, command) =>
+		command.cardId === card.cardId && command.kind === 'open'
+			&& (!latest || Date.parse(command.createdAt) >= Date.parse(latest.createdAt)) ? command : latest, null);
+	const openMode = bridgeUp && card.connected && card.state !== 'offline' && safePane
+		? 'focus'
+		: currentResumeTarget && !pendingResume ? 'resume' : null;
 	const needsYou = effectiveState === 'blocked' || Boolean(card.latestReplyMarker?.needsYou
 		&& compareTimeline(card.latestReplyMarker, card.latestUserMarker) > 0);
 	return {
@@ -322,6 +338,23 @@ function sessionView(store, card, at = store.updatedAt) {
 		...(card.historyWindow ? { historyWindow: card.historyWindow } : {}),
 		askEnabled: card.askEnabled,
 		...(card.askDisabledReason ? { askDisabledReason: card.askDisabledReason } : {}),
+		...(latestOpenCommand ? { latestOpenRequest: {
+			requestId: latestOpenCommand.requestId, status: latestOpenCommand.state,
+			...(latestOpenCommand.mode ? { mode: latestOpenCommand.mode } : {}),
+			...(latestOpenCommand.outcome ? { outcome: latestOpenCommand.outcome } : {}),
+			...(latestOpenCommand.error ? { error: latestOpenCommand.error } : {}),
+			...(latestOpenCommand.finishedAt ? { finishedAt: latestOpenCommand.finishedAt } : {}),
+		} } : {}),
+		openEnabled: openMode !== null,
+		openMode,
+		...(!openMode ? { openDisabledReason: !bridgeUp
+			? 'The Herdr bridge is offline.'
+			: pendingResume?.error || (pendingResume?.state === 'unknown'
+				? 'Herdr did not confirm whether this session opened. Check Herdr before retrying.'
+				: pendingResume?.state === 'sent'
+					? 'Herdr confirmed the session resumed; waiting for the session list to refresh.'
+					: pendingResume ? 'A resume request is already in progress.'
+						: card.resumeDisabledReason || 'This session cannot be safely reopened from its saved identity.') } : {}),
 		...(card.summary ? { summary: card.summary } : {}),
 		...(card.latestRequest ? { latestRequest: card.latestRequest } : {}),
 		...(card.lastReplyAt ? { lastReplyAt: card.lastReplyAt } : {}),
@@ -358,6 +391,8 @@ function normalizeLoaded(data) {
 		for (const key of oldSummaryKeys.slice(0, oldSummaryKeys.length - MAX_ACTIVITY_SUMMARIES)) delete data.activitySummaries[key];
 	}
 	for (const card of Object.values(data.cards)) {
+		card.resumeEnabled ??= false;
+		card.resumeDisabledReason ??= null;
 		card.events ||= [];
 		card.latestUserMarker ??= card.events.filter((event) => event.kind === 'user').map(timelineMarker).reduce(latestMarker, null);
 		card.latestReplyMarker ??= card.events.filter((event) => event.kind === 'reply' || event.kind === 'attention').map(timelineMarker).reduce(latestMarker, null);
@@ -369,6 +404,21 @@ function normalizeLoaded(data) {
 		card.summary = card.latestReplyMarker?.text.slice(0, 1_200) ?? card.summary ?? null;
 		card.lastReplyAt = card.latestReplyMarker?.at ?? card.lastReplyAt ?? null;
 		card.eventAliases ||= {};
+	}
+	for (const command of Object.values(data.commands)) {
+		if (command.kind !== 'open' || command.mode) continue;
+		const card = data.cards[command.cardId];
+		if (!card) continue;
+		command.mode = 'focus';
+		Object.assign(command, {
+			workspaceId: card.workspaceId, workspace: card.workspace, tab: card.tab, title: card.title, agent: card.agent,
+		});
+		command.fingerprint = JSON.stringify({
+			cardId: command.cardId, kind: command.kind, mode: 'focus', purpose: command.purpose ?? null,
+			message: command.message ?? null, workspaceId: command.workspaceId, workspace: command.workspace,
+			tab: command.tab, title: command.title, agent: command.agent, identity: clone(command.identity),
+			serverSession: command.serverSession, bridgeId: command.bridgeId,
+		});
 	}
 	for (const connection of Object.values(data.connections)) {
 		const known = new Set([
@@ -405,7 +455,8 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 	if (fs.existsSync(file)) {
 		try {
 			const loaded = JSON.parse(fs.readFileSync(file, 'utf8'));
-			persistActivityMigration = !loaded.activityInitialized;
+			persistActivityMigration = !loaded.activityInitialized
+				|| Object.values(loaded.commands || {}).some((command) => command.kind === 'open' && !command.mode);
 			data = normalizeLoaded(loaded);
 		}
 		catch (error) { throw new Error(`Unable to load Work store: ${error.message}`, { cause: error }); }
@@ -596,10 +647,14 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 		return command;
 	}
 
-	function requestCommand({ requestId, kind, purpose, card, message }) {
+	function requestCommand({ requestId, kind, mode, purpose, card, message }) {
 		const id = string(requestId, 'requestId', MAX_ID);
 		const existing = own(data.commands, id) ? data.commands[id] : null;
-		const expected = { cardId: card.cardId, kind, purpose: purpose ?? null, message: message ?? null, identity: clone(card.identity), serverSession: card.serverSession, bridgeId: card.bridgeId };
+		const expected = {
+			cardId: card.cardId, kind, ...(mode ? { mode } : {}), purpose: purpose ?? null, message: message ?? null,
+			...(kind === 'open' ? { workspaceId: card.workspaceId, workspace: card.workspace, tab: card.tab, title: card.title, agent: card.agent } : {}),
+			identity: clone(card.identity), serverSession: card.serverSession, bridgeId: card.bridgeId,
+		};
 		if (existing) {
 			if (existing.fingerprint !== JSON.stringify(expected)) fail(409, 'request_conflict', 'requestId was already used for a different command');
 			return existing;
@@ -607,6 +662,13 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 		const command = addCommand({ ...expected, requestId: id, fingerprint: JSON.stringify(expected), state: 'queued', createdAt: clock() });
 		if (purpose === 'check') card.lastCheckRequestedAt = command.createdAt;
 		return command;
+	}
+
+	function sameResumeIdentity(command, card) {
+		return command.kind === 'open' && command.mode === 'resume'
+			&& command.bridgeId === card.bridgeId && command.identity?.sessionId
+			&& command.identity.sessionId === card.identity.sessionId
+			&& command.identity.agent === card.agent && command.identity.agent === card.identity.agent;
 	}
 
 	function expireClaims() {
@@ -648,13 +710,33 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 				const activeNativeKeys = new Set(inputSessions
 					.filter((session) => session.identity.sessionId && session.connected && session.state !== 'offline')
 					.map((session) => `${session.agent}\0${session.identity.sessionId}`));
+				const orderedSessions = [...inputSessions].sort((left, right) => {
+					const leftActive = Boolean(left.identity.sessionId && left.connected && left.state !== 'offline');
+					const rightActive = Boolean(right.identity.sessionId && right.connected && right.state !== 'offline');
+					return Number(rightActive) - Number(leftActive);
+				});
 				const activeReconnectSources = new Set(inputSessions
 					.filter((session) => session.identity.sessionId && session.connected && session.state !== 'offline' && session.reconnectFromSourceId)
 					.map((session) => session.reconnectFromSourceId));
-				for (const session of inputSessions) {
+				for (const session of orderedSessions) {
 					const owner = own(data.sourceOwners, session.sourceId) ? data.sourceOwners[session.sourceId] : null;
 					if (owner && owner.bridgeId !== bridgeId) fail(409, 'source_owned', 'sourceId is already owned by another bridge');
 					let card = owner ? cardById(owner.cardId) : null;
+					const nativeKey = session.identity.sessionId ? `${session.agent}\0${session.identity.sessionId}` : null;
+					if (nativeKey && activeNativeKeys.has(nativeKey) && (!session.connected || session.state === 'offline')) {
+						const matches = [...Object.values(data.cards), ...Object.values(nextCards)].filter((candidate) =>
+							candidate.bridgeId === bridgeId && candidate.agent === session.agent && candidate.identity.sessionId === session.identity.sessionId);
+						if (matches.length > 1) fail(409, 'native_identity_ambiguous', 'Multiple Work histories match this native session');
+						if (matches.length === 1) {
+						const activeCard = cardById(matches[0].cardId) || matches[0];
+						if (card && canonicalCardId(card.cardId) !== canonicalCardId(activeCard.cardId)) {
+							fail(409, 'reconnect_conflict', 'Offline history does not resolve to the active native session card');
+						}
+						safeSet(data.sourceOwners, session.sourceId, { bridgeId, cardId: activeCard.cardId });
+						seenCards.add(activeCard.cardId);
+						continue;
+					}
+					}
 					if (!session.identity.sessionId && card && (activeReconnectSources.has(session.sourceId)
 						|| (card.identity.sessionId && activeNativeKeys.has(`${card.agent}\0${card.identity.sessionId}`)))) {
 						seenCards.add(card.cardId);
@@ -715,6 +797,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 							tabId: session.tabId ?? null, tab: session.tab, title: session.title, agent: session.agent,
 							state: session.state, connected: session.connected, transcriptAvailable: session.transcriptAvailable, historyWindow: session.historyWindow ?? null,
 							askEnabled: session.askEnabled, askDisabledReason: session.askDisabledReason ?? null,
+							resumeEnabled: session.resumeEnabled, resumeDisabledReason: session.resumeDisabledReason ?? null,
 							createdAt: at, updatedAt: at, latestSeq: 0, latestUserSeq: 0, latestAttentionSeq: 0, attentionResolvedSeq: 0, latestReplySeq: 0,
 							latestRequest: null, summary: null, lastReplyAt: null, latestUserMarker: null, latestReplyMarker: null,
 							eventBaselineCaptured: session.transcriptAvailable,
@@ -743,7 +826,8 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 						workspaceId: session.workspaceId ?? null, workspace: session.workspace,
 						tabId: session.tabId ?? null, tab: session.tab, title: session.title, agent: session.agent,
 						state: session.state, connected: session.connected, transcriptAvailable: session.transcriptAvailable, historyWindow: session.historyWindow ?? null,
-						askEnabled: session.askEnabled, askDisabledReason: session.askDisabledReason ?? null, updatedAt: at,
+						askEnabled: session.askEnabled, askDisabledReason: session.askDisabledReason ?? null,
+						resumeEnabled: session.resumeEnabled, resumeDisabledReason: session.resumeDisabledReason ?? null, updatedAt: at,
 					});
 					if (promoted || session.reconnectFromSourceId) card.sourceId = session.sourceId;
 					safeSet(data.sourceOwners, session.sourceId, { bridgeId, cardId: card.cardId });
@@ -756,18 +840,29 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 					const changes = [];
 					for (const key of ['title', 'workspace', 'tab']) if (previous && previous[key] !== session[key]) changes.push(key);
 					if (changes.length) activityEntry({ id: `rename:${card.cardId}:${at}`, at, type: 'rename', card, changes }, `rename:${card.cardId}:${at}`);
-					if (identityChanged || serverSessionChanged || !session.connected || session.state === 'offline' || !session.askEnabled) {
-						for (const command of Object.values(data.commands)) {
-							const unsafeAsk = command.kind === 'ask' && !session.askEnabled;
-							const invalid = identityChanged || serverSessionChanged || !session.connected || session.state === 'offline' || unsafeAsk;
-							if (command.cardId === card.cardId && invalid && ['queued', 'claimed'].includes(command.state)) {
-								command.state = command.state === 'claimed' ? 'unknown' : 'failed';
-								command.error = command.state === 'unknown'
-									? 'Delivery status is unknown because the target identity changed or went offline.'
-									: identityChanged || serverSessionChanged ? 'Target identity changed before delivery.' : unsafeAsk ? 'Asking is disabled for this session.' : 'Target session is offline.';
-								command.finishedAt = at;
-							}
-						}
+					for (const command of Object.values(data.commands)) {
+						if (command.cardId === card.cardId && command.kind === 'open' && command.mode === 'resume'
+							&& ['unknown', 'sent'].includes(command.state) && command.outcome !== 'focused'
+							&& session.connected && command.identity?.sessionId === session.identity.sessionId
+							&& command.identity?.agent === session.agent) command.resumeObservedAt ||= at;
+						if (command.cardId !== card.cardId || !['queued', 'claimed'].includes(command.state)) continue;
+						const safeResumeIdentity = sameResumeIdentity(command, card)
+							&& (command.state === 'claimed' || !session.connected && session.state === 'offline' && session.resumeEnabled);
+						const unsafeAsk = command.kind === 'ask' && !session.askEnabled;
+						const unsafeResume = command.kind === 'open' && command.mode === 'resume' && !safeResumeIdentity;
+						const unavailableFocus = command.kind === 'open' && command.mode !== 'resume' && (!session.connected || session.state === 'offline');
+						const invalid = (identityChanged && !safeResumeIdentity) || serverSessionChanged
+							|| unavailableFocus || unsafeAsk || unsafeResume;
+						if (!invalid) continue;
+						command.state = command.state === 'claimed' ? 'unknown' : 'failed';
+						command.error = command.state === 'unknown'
+							? 'Delivery status is unknown because the target identity changed or went offline.'
+							: serverSessionChanged || identityChanged && !safeResumeIdentity
+								? 'Target identity changed before delivery.'
+								: unsafeAsk ? 'Asking is disabled for this session.'
+									: unsafeResume ? 'The exact saved session is no longer available for resume.'
+										: 'Target session is offline.';
+						command.finishedAt = at;
 					}
 					const known = new Set(Object.keys(card.eventFingerprints));
 					const verifiedReconnect = Boolean(session.reconnectFromSourceId || promoted);
@@ -835,6 +930,8 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 						}, `state:${card.cardId}:${at}:offline`);
 						card.connected = false;
 						card.state = 'offline';
+						card.resumeEnabled = false;
+						card.resumeDisabledReason = 'This session is no longer available from the current Herdr inventory.';
 						card.updatedAt = at;
 						for (const command of Object.values(data.commands)) {
 							if (command.cardId === card.cardId && ['queued', 'claimed'].includes(command.state)) {
@@ -943,12 +1040,25 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 				}));
 		},
 
+		bridgeResumeTargets(bridgeId) {
+			const id = normalizeBridgeId(bridgeId);
+			return Object.values(data.cards).filter((card) => !own(data.mergedCards, card.cardId))
+				.filter((card) => card.bridgeId === id && card.identity.sessionId)
+				.map((card) => ({
+					sourceId: card.sourceId, identity: clone(card.identity), agent: card.agent,
+					workspaceId: card.workspaceId, workspace: card.workspace,
+					tabId: card.tabId, tab: card.tab, title: card.title,
+					historyWindow: card.historyWindow,
+					transcriptAvailable: card.transcriptAvailable,
+				}));
+		},
+
 		conversation(cardId) {
 			const card = getCard(cardId);
 			return {
 				session: sessionView(data, card, clock()),
 				events: card.events.map(publicEvent),
-				commands: Object.values(data.commands).filter((command) => command.cardId === card.cardId).map((command) => ({ requestId: command.requestId, kind: command.kind, ...(command.purpose ? { purpose: command.purpose } : {}), message: command.message, status: command.state, createdAt: command.createdAt, ...(command.error ? { error: command.error } : {}) })),
+				commands: Object.values(data.commands).filter((command) => command.cardId === card.cardId).map((command) => ({ requestId: command.requestId, kind: command.kind, ...(command.mode ? { mode: command.mode } : {}), ...(command.purpose ? { purpose: command.purpose } : {}), message: command.message, status: command.state, ...(command.outcome ? { outcome: command.outcome } : {}), createdAt: command.createdAt, ...(command.error ? { error: command.error } : {}) })),
 			};
 		},
 
@@ -970,12 +1080,39 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 			return { requestId: command.requestId, status: command.state };
 		},
 
-		open({ id, requestId }) {
-			const card = liveSession(getCard(id));
-			if (!card.identity.paneId || !card.identity.terminalId) fail(409, 'unsafe_target', 'This session does not have a safe pane identity');
-			const command = requestCommand({ requestId, kind: 'open', card });
+		open({ id, requestId, mode }) {
+			const card = getCard(id);
+			const commandId = string(requestId, 'requestId', MAX_ID);
+			const existing = own(data.commands, commandId) ? data.commands[commandId] : null;
+			if (existing) {
+				const replay = requestCommand({ requestId: commandId, kind: 'open', mode: existing.mode, card });
+				return { requestId: replay.requestId, status: replay.state, ...(replay.mode ? { mode: replay.mode } : {}) };
+			}
+			const connection = own(data.connections, card.bridgeId) ? data.connections[card.bridgeId] : null;
+			if (!online(connection, clock())) fail(409, 'offline', 'Herdr bridge is offline');
+			const selectedMode = mode === undefined
+				? sessionView(data, card, clock()).openMode
+				: enumValue(mode, ['focus', 'resume'], 'mode');
+			if (selectedMode === 'focus') {
+				liveSession(card);
+				if (!card.identity.paneId || !card.identity.terminalId) fail(409, 'unsafe_target', 'This session does not have a safe pane identity');
+			} else if (selectedMode === 'resume') {
+				if (card.connected && card.state !== 'offline') fail(409, 'unsafe_target', 'This session is already open in Herdr');
+				if (card.serverSession !== connection.serverSession || !card.resumeEnabled || !card.identity.sessionId) {
+					fail(409, 'unsafe_target', card.resumeDisabledReason || 'This session cannot be safely resumed by the current Herdr bridge');
+				}
+				const otherAttempt = Object.values(data.commands).find((command) => command.requestId !== commandId
+					&& command.cardId === card.cardId && command.kind === 'open' && command.mode === 'resume'
+					&& (['queued', 'claimed'].includes(command.state)
+						|| command.state === 'unknown' && !command.resumeObservedAt
+						|| command.state === 'sent' && ['focused', 'resumed'].includes(command.outcome) && !command.resumeObservedAt));
+				if (otherAttempt) fail(409, 'resume_pending', otherAttempt.error || (otherAttempt.state === 'unknown'
+					? 'Herdr did not confirm whether this session opened. Check Herdr before retrying.'
+					: 'A resume request is already queued or running.'));
+			} else fail(409, 'unsafe_target', 'This session has no safe Herdr open action');
+			const command = requestCommand({ requestId: commandId, kind: 'open', mode: selectedMode, card });
 			persist();
-			return { requestId: command.requestId, status: command.state };
+			return { requestId: command.requestId, status: command.state, mode: selectedMode };
 		},
 
 		check({ ids, requestId }) {
@@ -1022,13 +1159,21 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 			for (const command of Object.values(data.commands)) {
 				if (command.bridgeId !== id || command.state !== 'queued') continue;
 				const card = data.cards[command.cardId];
-				const safe = card && card.connected && card.state !== 'offline' && card.serverSession === command.serverSession && identityKey(card.identity) === identityKey(command.identity);
-				if (!safe || (command.kind === 'ask' && !card.askEnabled)) {
+				const connection = own(data.connections, id) ? data.connections[id] : null;
+				const identityMatches = card && (identityKey(card.identity) === identityKey(command.identity) || sameResumeIdentity(command, card));
+				const currentIdentity = card && card.serverSession === command.serverSession && identityMatches;
+				const safeResume = command.kind === 'open' && command.mode === 'resume' && card?.resumeEnabled
+					&& !card.connected && card.state === 'offline' && card.identity.sessionId;
+				const safeFocus = command.kind === 'open' && command.mode !== 'resume' && card?.connected && card.state !== 'offline';
+				const safeAsk = command.kind === 'ask' && card?.connected && card.state !== 'offline' && card.askEnabled;
+				const safe = card && currentIdentity && connection?.serverSession === command.serverSession && online(connection, at)
+					&& (safeResume || safeFocus || safeAsk);
+				if (!safe) {
 					command.state = 'failed'; command.error = 'Target is offline, unsafe, or has changed identity.'; command.finishedAt = at;
 					changed = true;
 					continue;
 				}
-				commands.push({ requestId: command.requestId, cardId: command.cardId, sourceId: card.sourceId, kind: command.kind, ...(command.purpose ? { purpose: command.purpose } : {}), message: command.message, identity: clone(command.identity), status: command.state, createdAt: command.createdAt });
+				commands.push({ requestId: command.requestId, cardId: command.cardId, sourceId: card.sourceId, kind: command.kind, ...(command.mode ? { mode: command.mode } : {}), ...(command.purpose ? { purpose: command.purpose } : {}), message: command.message, identity: clone(command.identity), ...(command.kind === 'open' ? { workspaceId: command.workspaceId, workspace: command.workspace, tab: command.tab, title: command.title, agent: command.agent } : {}), status: command.state, createdAt: command.createdAt });
 			}
 			if (changed) persist();
 			return { commands };
@@ -1043,11 +1188,19 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 			if (command.bridgeId !== bridge) fail(403, 'wrong_bridge', 'Command belongs to another bridge');
 			const card = data.cards[command.cardId];
 			const connection = own(data.connections, bridge) ? data.connections[bridge] : null;
-			const targetIsCurrent = card && card.connected && card.state !== 'offline' && card.serverSession === command.serverSession && online(connection, clock()) && identityKey(card.identity) === identityKey(command.identity) && (command.kind !== 'ask' || card.askEnabled);
+			const identityMatches = card && (identityKey(card.identity) === identityKey(command.identity) || sameResumeIdentity(command, card));
+			const sameCurrentTarget = card && card.serverSession === command.serverSession && connection?.serverSession === command.serverSession && online(connection, clock()) && identityMatches;
+			const targetIsCurrent = sameCurrentTarget && (command.kind === 'ask'
+				? card.connected && card.state !== 'offline' && card.askEnabled
+				: command.mode === 'resume'
+					? command.state === 'claimed' && command.claimedBy === bridge
+						? Boolean(card.identity.sessionId)
+						: card.resumeEnabled && !card.connected && card.state === 'offline' && Boolean(card.identity.sessionId)
+					: card.connected && card.state !== 'offline');
 			if (command.state === 'claimed' && command.claimedBy === bridge && targetIsCurrent) {
 				command.claimedAt = clock();
 				persist();
-				return { command: { requestId: command.requestId, cardId: command.cardId, sourceId: card.sourceId, kind: command.kind, ...(command.purpose ? { purpose: command.purpose } : {}), message: command.message, identity: clone(command.identity), status: command.state }, session: sessionView(data, card, clock()) };
+				return { command: { requestId: command.requestId, cardId: command.cardId, sourceId: card.sourceId, kind: command.kind, ...(command.mode ? { mode: command.mode } : {}), ...(command.purpose ? { purpose: command.purpose } : {}), message: command.message, identity: clone(command.identity), ...(command.kind === 'open' ? { workspaceId: command.workspaceId, workspace: command.workspace, tab: command.tab, title: command.title, agent: command.agent } : {}), status: command.state }, session: sessionView(data, card, clock()) };
 			}
 			if (command.state !== 'queued') fail(409, 'not_queued', 'Command is no longer queued');
 			if (!targetIsCurrent) {
@@ -1056,24 +1209,31 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 			}
 			command.state = 'claimed'; command.claimedAt = clock(); command.claimedBy = bridge;
 			persist();
-			return { command: { requestId: command.requestId, cardId: command.cardId, sourceId: card.sourceId, kind: command.kind, ...(command.purpose ? { purpose: command.purpose } : {}), message: command.message, identity: clone(command.identity), status: command.state }, session: sessionView(data, card, clock()) };
+			return { command: { requestId: command.requestId, cardId: command.cardId, sourceId: card.sourceId, kind: command.kind, ...(command.mode ? { mode: command.mode } : {}), ...(command.purpose ? { purpose: command.purpose } : {}), message: command.message, identity: clone(command.identity), ...(command.kind === 'open' ? { workspaceId: command.workspaceId, workspace: command.workspace, tab: command.tab, title: command.title, agent: command.agent } : {}), status: command.state }, session: sessionView(data, card, clock()) };
 		},
 
-		result({ requestId, bridgeId, status, error }) {
+		result({ requestId, bridgeId, status, error, outcome }) {
 			const id = string(requestId, 'requestId', MAX_ID);
 			const bridge = normalizeBridgeId(bridgeId);
 			const finalStatus = enumValue(status, ['sent', 'failed', 'unknown'], 'status');
 			const cleanError = optionalString(error, 'error', 2_000);
+			const cleanOutcome = outcome === undefined ? undefined : enumValue(outcome, ['focused', 'resumed'], 'outcome');
 			const command = own(data.commands, id) ? data.commands[id] : null;
 			if (!command) fail(404, 'not_found', 'Work command not found');
 			if (command.bridgeId !== bridge) fail(403, 'wrong_bridge', 'Command belongs to another bridge');
-			if (command.state === finalStatus && (command.error ?? undefined) === cleanError) return { requestId: id, status: command.state };
+			if (cleanOutcome !== undefined && (finalStatus !== 'sent' || command.kind !== 'open'
+				|| (command.mode !== 'resume' && cleanOutcome !== 'focused'))) fail(400, 'invalid_input', 'Command outcome does not match the open action');
+			if (command.state === finalStatus && (command.error ?? undefined) === cleanError && (command.outcome ?? undefined) === cleanOutcome) return { requestId: id, status: command.state, ...(command.outcome ? { outcome: command.outcome } : {}) };
 			if (command.state !== 'claimed' || command.claimedBy !== bridge) fail(409, 'not_claimed', 'Command was not claimed by this bridge');
 			command.state = finalStatus;
 			if (cleanError !== undefined) command.error = cleanError;
+			if (cleanOutcome !== undefined) {
+				command.outcome = cleanOutcome;
+				if (command.mode === 'resume' && cleanOutcome === 'focused') command.resumeObservedAt = clock();
+			}
 			command.finishedAt = clock();
 			persist();
-			return { requestId: id, status: command.state };
+			return { requestId: id, status: command.state, ...(command.outcome ? { outcome: command.outcome } : {}) };
 		},
 	};
 }

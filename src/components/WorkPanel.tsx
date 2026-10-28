@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Card } from '../lib/types';
-import { askDisabledReason, canAskSession, canTargetSession, reuseRequestAttempt, targetDisabledReason, type RequestAttempt } from '../lib/work-helpers';
-import { useWork } from '../lib/work';
+import { askDisabledReason, canAskSession, newWorkRequestId, reuseRequestAttempt, workOpenAction, workOpenRequestNotice, type RequestAttempt } from '../lib/work-helpers';
+import { useWork, type WorkCommand } from '../lib/work';
 import { isHttpUrl } from '../lib/labels';
 import { stripMd } from '../../shared/notes.mjs';
 import { linkify } from '../lib/linkify';
@@ -14,16 +14,65 @@ const safeWorkLink = (value: string) => {
   const url = new URL(value);
   return !url.username && !url.password;
 };
-export function WorkCardStatus({ cardId }: { cardId: string }) {
-  const { roomWork, sessions } = useWork();
+function commandStatus(command: WorkCommand): string {
+  if (command.kind === 'ask') return command.status === 'sent' ? 'Delivered to original discussion' : command.status;
+  if (command.status === 'sent') {
+    if (command.outcome === 'focused') return 'Focused in Herdr';
+    if (command.outcome === 'resumed') return 'Resumed in Herdr';
+    return 'Sent to Herdr; awaiting confirmation';
+  }
+  return command.status === 'queued' ? 'Queued for Herdr' : command.status;
+}
+export function WorkCardStatus({ cardId, readOnly = false }: { cardId: string; readOnly?: boolean }) {
+  const work = useWork();
+  const { roomWork, sessions } = work;
   const session = sessions.find((item) => item.cardId === cardId);
+  const openAttempt = useRef<RequestAttempt | null>(null);
+  const [opening, setOpening] = useState(false);
+  const [openError, setOpenError] = useState('');
+  const [now, setNow] = useState(Date.now);
+  const openRequest = session?.latestOpenRequest;
+  useEffect(() => {
+    setNow(Date.now());
+    if (!openRequest?.finishedAt || ['queued', 'claimed'].includes(openRequest.status)) return;
+    const remaining = Date.parse(openRequest.finishedAt) + 5_000 - Date.now();
+    if (!Number.isFinite(remaining) || remaining <= 0) return;
+    const timer = window.setTimeout(() => setNow(Date.now()), remaining + 1);
+    return () => window.clearTimeout(timer);
+  }, [openRequest?.requestId, openRequest?.status, openRequest?.finishedAt]);
+  useEffect(() => {
+    if (openAttempt.current?.requestId !== openRequest?.requestId) return;
+    openAttempt.current = null;
+    setOpenError('');
+  }, [openRequest?.requestId]);
   if (!roomWork || !session) return null;
+  const openAction = workOpenAction(session);
+  const openNotice = workOpenRequestNotice(openRequest, now);
   const preview = session.summary ? stripMd(session.summary).replace(/\s+/g, ' ').slice(0, 90) : '';
+  const openMode = openAction.mode;
+  const openDiscussion = async (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!openAction.enabled || !openMode || opening) return;
+    const attempt = reuseRequestAttempt(openAttempt.current, `open:${cardId}:${openMode}`, newWorkRequestId);
+    openAttempt.current = attempt;
+    setOpening(true);
+    setOpenError('');
+    try {
+      await work.openInHerdr(cardId, attempt.requestId, openMode);
+      openAttempt.current = null;
+    } catch (cause) { setOpenError((cause as Error).message); }
+    finally { setOpening(false); }
+  };
   return <span className={`work-card-state${session.needsYou ? ' needs-you' : ''}`} title={`${session.agent} · ${stateLabel(session.state)}${session.unread ? ` · ${session.unread} unread` : ''}`}>
     <span className="work-card-dot" aria-hidden="true" />
     <strong className="work-card-agent">{session.agent}</strong>
     <span>{session.needsYou ? 'Needs attention' : session.unread ? `${session.unread} unread` : stateLabel(session.state)}</span>
     {preview && <span className="work-card-preview" title={preview}>{preview}</span>}
+    {!readOnly && openAction.enabled && openMode && <button type="button" className="work-card-open" onPointerDown={(event) => event.stopPropagation()} onClick={openDiscussion} disabled={opening} aria-label={`${openAction.label}: ${session.title || session.agent}`} title={openMode === 'resume' ? 'Resume this session in Herdr' : 'Open this session in Herdr'}>{opening ? 'Queueing…' : openMode === 'resume' ? 'Resume' : 'Open'}</button>}
+    {openNotice && <span className="work-card-open-queued">{openNotice}</span>}
+    {openError && <span className="work-card-open-error" role="alert">{openError}</span>}
+    <span className="sr-only" aria-live="polite">{openNotice}</span>
   </span>;
 }
 
@@ -83,19 +132,22 @@ export default function WorkPanel({ card }: { card: Card }) {
   };
   const open = () => {
     if (busy) return;
-    if (!canTargetSession(session)) { setError(targetDisabledReason(session) || 'This session cannot accept requests.'); return; }
-    const attempt = reuseRequestAttempt(openAttempt.current, `open:${card.id}`);
+    const openAction = workOpenAction(session);
+    if (!openAction.enabled || !openAction.mode) { setError(openAction.reason); return; }
+    const mode = openAction.mode;
+    const attempt = reuseRequestAttempt(openAttempt.current, `open:${card.id}:${mode}`);
     openAttempt.current = attempt;
     setBusy(true); setError(''); setNotice('');
-    void work.openInHerdr(card.id, attempt.requestId).then(() => {
+    void work.openInHerdr(card.id, attempt.requestId, mode).then(() => {
       openAttempt.current = null;
-      setNotice('Open request queued for this session.');
+      setNotice(`${mode === 'resume' ? 'Resume' : 'Open'} request queued for this session.`);
     }).catch((cause) => {
       setError((cause as Error).message);
     }).finally(() => setBusy(false));
   };
   const commands = cached?.commands ?? [];
-  const targetReason = targetDisabledReason(session);
+  const openAction = workOpenAction(session);
+  const openReason = openAction.reason;
   const askReason = askDisabledReason(session);
 
   return <section className="work-panel" aria-label="Card activity">
@@ -117,13 +169,14 @@ export default function WorkPanel({ card }: { card: Card }) {
       </dl>
     </details>
     <div className="work-panel-actions">
-      <button type="button" className="work-button work-primary" disabled={busy || !!targetReason} title={targetReason || 'Open the connected discussion in Herdr'} onClick={open}>Open original</button>
+      <button type="button" className="work-button work-primary" disabled={busy || !openAction.enabled || !openAction.mode} title={openReason || (openAction.mode === 'resume' ? 'Resume this saved session in Herdr' : 'Open this session in Herdr')} onClick={open}>{openAction.label}</button>
       {session.unread > 0 && latestDisplayedSeq > 0 && <button type="button" className="work-button" disabled={busy} onClick={() => void run(() => work.markSeen(card.id, latestDisplayedSeq), 'Shown replies marked read.')}>Mark read · {session.unread}</button>}
     </div>
     {session.needsYou && <p className="work-needs-you" role="status">This card needs your attention.</p>}
+    {!openAction.enabled && <p className="work-open-reason" role="status">{openReason}</p>}
     {commands.length > 0 && <div className="work-queued" aria-label="Activity requests">
       {commands.map((command) => <div className="work-queued-row" key={command.requestId}>
-        <span><strong>{command.kind === 'open' ? 'Open request' : command.purpose === 'check' ? 'Source check' : 'Ask request'}</strong> · {command.status === 'sent' ? command.kind === 'open' ? 'Focused in Herdr' : 'Delivered to original discussion' : command.status}{command.purpose !== 'check' && command.message ? ` · ${command.message}` : ''}{command.error ? ` · ${command.error}` : ''}</span>
+        <span><strong>{command.kind === 'open' ? command.mode === 'resume' ? 'Resume request' : 'Open request' : command.purpose === 'check' ? 'Source check' : 'Ask request'}</strong> · {commandStatus(command)}{command.purpose !== 'check' && command.message ? ` · ${command.message}` : ''}{command.error ? ` · ${command.error}` : ''}</span>
         {command.status === 'queued' && <button type="button" disabled={busy} onClick={() => void run(() => work.cancel(command.requestId), 'Request cancelled.')}>Cancel</button>}
       </div>)}
     </div>}

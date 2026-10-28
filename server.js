@@ -605,6 +605,7 @@ async function workRoute(req, url, json) {
       if (p === '/kanban/work/bridge/commands') return json(workStore.commands(url.searchParams.get('bridgeId')));
       if (p === '/kanban/work/bridge/history-targets') return json({
         sessions: workStore.bridgeHistoryTargets(url.searchParams.get('bridgeId')),
+        resumeTargets: workStore.bridgeResumeTargets(url.searchParams.get('bridgeId')),
         notifications: { server: NTFY_SERVER, topic: WORK_NTFY_TOPIC },
       });
       return json({ error: 'not_found' }, 404);

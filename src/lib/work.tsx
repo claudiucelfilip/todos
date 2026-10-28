@@ -1,7 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { currentAccount, currentRoom } from './account';
+import { shouldPollWorkQuickly, type WorkOpenRequestStatus } from './work-helpers';
 
 export type WorkStateName = 'working' | 'idle' | 'blocked' | 'offline' | 'unknown';
+export type WorkOpenMode = 'focus' | 'resume';
 export type WorkFilter = 'all' | 'needs-you' | 'unread';
 export interface WorkSession {
   cardId: string;
@@ -13,6 +15,10 @@ export interface WorkSession {
   identity: { paneId?: string; terminalId?: string; sessionId?: string };
   askEnabled?: boolean;
   askDisabledReason?: string;
+  openEnabled: boolean;
+  openMode: WorkOpenMode | null;
+  openDisabledReason?: string;
+  latestOpenRequest?: WorkOpenRequestStatus;
   state: WorkStateName;
   connected: boolean;
   transcriptAvailable: boolean;
@@ -36,6 +42,8 @@ export interface WorkEvent {
 export interface WorkCommand {
   requestId: string;
   kind: 'ask' | 'open';
+  mode?: WorkOpenMode;
+  outcome?: 'focused' | 'resumed';
   purpose?: 'check';
   message?: string;
   status: 'queued' | 'claimed' | 'sent' | 'failed' | 'unknown' | 'cancelled';
@@ -55,7 +63,7 @@ interface WorkContextValue extends WorkResponse {
   cachedConversation(cardId: string): WorkConversation | undefined;
   markSeen(cardId: string, through: number): Promise<void>;
   ask(cardId: string, message: string, requestId: string): Promise<void>;
-  openInHerdr(cardId: string, requestId: string): Promise<void>;
+  openInHerdr(cardId: string, requestId: string, mode: WorkOpenMode): Promise<void>;
   cancel(requestId: string): Promise<void>;
   check(ids: string[], requestId: string): Promise<number>;
   passesFilter(cardId: string): boolean;
@@ -95,6 +103,7 @@ export function WorkProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState('');
   const [filter, setFilter] = useState<WorkFilter>('all');
   const [conversations, setConversations] = useState<Record<string, WorkConversation>>({});
+  const quickPoll = shouldPollWorkQuickly(data.sessions);
 
   const refresh = useCallback(async () => {
     const scope = scopeKey;
@@ -116,9 +125,14 @@ export function WorkProvider({ children }: { children: ReactNode }) {
     setFilter('all'); setLoading(roomWork); setError('');
     if (!roomWork) return;
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 30000);
-    return () => { window.clearInterval(timer); refreshRevision.current++; responseRevision.current++; appliedResponseRevision.current = responseRevision.current; };
+    return () => { refreshRevision.current++; responseRevision.current++; appliedResponseRevision.current = responseRevision.current; };
   }, [roomWork, scopeKey, refresh]);
+
+  useEffect(() => {
+    if (!roomWork) return;
+    const timer = window.setInterval(() => void refresh(), quickPoll ? 2000 : 30000);
+    return () => window.clearInterval(timer);
+  }, [roomWork, scopeKey, refresh, quickPoll]);
 
   const conversation = useCallback(async (cardId: string, force = false) => {
     if (!force && conversationsRef.current[cardId]) return conversationsRef.current[cardId];
@@ -144,8 +158,8 @@ export function WorkProvider({ children }: { children: ReactNode }) {
     await request('/kanban/work/ask', { id: cardId, requestId: id, message });
     await Promise.all([refresh(), conversation(cardId, true)]);
   }, [conversation, refresh]);
-  const openInHerdr = useCallback(async (cardId: string, id: string) => {
-    await request('/kanban/work/open', { id: cardId, requestId: id });
+  const openInHerdr = useCallback(async (cardId: string, id: string, mode: WorkOpenMode) => {
+    await request('/kanban/work/open', { id: cardId, requestId: id, mode });
     await Promise.all([refresh(), conversation(cardId, true)]);
   }, [conversation, refresh]);
   const cancel = useCallback(async (id: string) => {

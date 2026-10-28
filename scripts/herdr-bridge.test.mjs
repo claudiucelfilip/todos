@@ -6,9 +6,12 @@ import path from 'node:path';
 import test from 'node:test';
 import {
 	buildInventory,
+	buildResumeCapabilitySessions,
 	appendHerdrEvent,
 	codexResumeId,
+	piResumeTranscriptPath,
 	currentSessionFor,
+	findClaudeTranscript,
 	findAgentProcess,
 	handleCommand,
 	pollDesktopWorkNotifications,
@@ -23,6 +26,7 @@ import {
 	writeHookIdentity,
 } from './herdr-bridge.mjs';
 import { createWorkStore } from '../shared/work-store.mjs';
+import { findUniqueResumeTranscript } from '../shared/herdr-restore.mjs';
 import {
 	collectTranscriptEvents,
 	parseClaudeRecord,
@@ -248,6 +252,125 @@ test('recovers recent local history for a known offline session without a Herdr 
 	assert.deepEqual(await recoverOfflineHistory([older], { state, findTranscript: async () => file }), []);
 	state.historyLinks = { 'trusted-source': 'trusted-session' };
 	assert.equal((await recoverOfflineHistory([older], { state, findTranscript: async (agent, id) => id === 'trusted-session' ? file : null })).length, 1);
+	const linkedRecovered = await recoverOfflineHistory([older], { state, findTranscript: async (agent, id) => id === 'trusted-session' ? file : null });
+	assert.equal(linkedRecovered[0].identity.sessionId, 'trusted-session', 'a previously verified local link can safely adopt the exact native ID');
+});
+
+test('transcript lookup rejects duplicate exact IDs instead of selecting the first project or CWD', async (t) => {
+	const home = await mkdtemp(path.join(os.tmpdir(), 'herdr-resume-duplicates-'));
+	t.after(() => rm(home, { recursive: true, force: true }));
+	const sessionId = 'duplicate-native-session';
+	for (const [agent, root, name, row] of [
+		['codex', path.join(home, '.codex/sessions'), (folder) => `rollout-${folder}-${sessionId}.jsonl`, (cwd) => JSON.stringify({ type: 'session_meta', payload: { id: sessionId, cwd } })],
+		['pi', path.join(home, '.pi/agent/sessions'), (folder) => path.join(folder, `_${sessionId}.jsonl`), (cwd) => JSON.stringify({ type: 'session', id: sessionId, cwd })],
+	]) {
+		for (const [index, cwd] of ['/project-a', '/project-b'].entries()) {
+			const folder = path.join(root, `folder-${index}`);
+			await mkdir(folder, { recursive: true });
+			await writeFile(path.join(folder, path.basename(name(String(index)))), `${row(cwd)}\n`);
+		}
+		assert.equal(await findUniqueResumeTranscript(agent, sessionId, { home }), null);
+	}
+	for (const [index, cwd] of ['/project-a', '/project-b'].entries()) {
+		const project = path.join(home, '.claude/projects', `project-${index}`);
+		await mkdir(project, { recursive: true });
+		await writeFile(path.join(project, `${sessionId}.jsonl`), `${JSON.stringify({ type: 'user', sessionId, cwd })}\n`);
+	}
+	assert.notEqual(await findClaudeTranscript(sessionId, path.join(home, '.claude')), null, 'history import keeps its current first-match lookup');
+	assert.equal(await findUniqueResumeTranscript('claude', sessionId, { home }), null);
+});
+
+test('resume capability refresh skips an exact native session already active under a new source ID', async () => {
+	const target = { sourceId: 'old-source', agent: 'codex', identity: { sessionId: 'native-session', agent: 'codex' }, workspace: 'Todos', tab: 'Work', title: 'Saved discussion', transcriptAvailable: true };
+	const findTarget = async () => ({ agent: 'codex', sessionId: 'native-session', transcriptPath: '/verified/session.jsonl', cwd: '/verified/project' });
+	const refreshed = await buildResumeCapabilitySessions([target], { findTarget });
+	assert.equal(refreshed.length, 1);
+	assert.equal(refreshed[0].resumeEnabled, true);
+	const active = await buildResumeCapabilitySessions([target], {
+		findTarget,
+		activeSessions: [{ sourceId: 'new-source', agent: 'codex', identity: target.identity, connected: true }],
+	});
+	assert.deepEqual(active, []);
+});
+
+test('Pi history remains available but resume stays disabled even with an injected exact target', async () => {
+	const target = { sourceId: 'pi-old-source', agent: 'pi', identity: { sessionId: 'pi-native-session', agent: 'pi' }, title: 'Pi discussion', transcriptAvailable: true };
+	let targetLookups = 0;
+	const refreshed = await buildResumeCapabilitySessions([target], {
+		findTarget: async () => { targetLookups++; return { agent: 'pi', sessionId: 'pi-native-session', transcriptPath: '/verified/pi.jsonl', cwd: '/verified/project' }; },
+	});
+	assert.equal(refreshed.length, 1);
+	assert.equal(refreshed[0].resumeEnabled, false);
+	assert.match(refreshed[0].resumeDisabledReason, /Pi cannot yet be safely reopened/);
+	assert.equal(targetLookups, 0);
+});
+
+test('live Pi history and focus remain available while offline resume is gated', async (t) => {
+	const dir = await mkdtemp(path.join(os.tmpdir(), 'todos-work-pi-live-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const file = path.join(dir, 'pi-session.jsonl');
+	await writeFile(file, [
+		JSON.stringify({ type: 'session', id: 'pi-native-session', cwd: dir }),
+		JSON.stringify({ type: 'message', id: 'pi-user-1', timestamp: fallbackTime, message: { role: 'user', content: [{ type: 'text', text: 'Remember this test token.' }] } }),
+		JSON.stringify({ type: 'message', id: 'pi-reply-1', timestamp: fallbackTime, message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'READY.' }] } }),
+	].join('\n') + '\n');
+	const identity = { terminalId: 'pi-term', sessionId: 'pi-native-session', paneId: 'w1:p1', agent: 'pi' };
+	const context = fixtureContext(identity, 'idle');
+	const [session] = await buildInventory({
+		state: { bridgeId: 'bridge-test', transcripts: {}, hookSessions: {}, historyLinks: {} },
+		context, getProcessIdentity: async () => null, resolveResumeHook: async () => null,
+		resolveTranscript: async () => file,
+	});
+	assert.equal(session.connected, true);
+	assert.equal(session.transcriptAvailable, true);
+	assert.equal(session.resumeEnabled, false);
+	assert.deepEqual(session.events.map(event => event.text), ['Remember this test token.', 'READY.']);
+
+	const { filename } = await withTempState(t);
+	const state = { version: 1, bridgeId: 'bridge-test', machine: 'Local', serverSession: 'test', hookSessions: {}, transcripts: {}, journal: {}, notificationEventIds: [], bootstrapComplete: true };
+	await writeFile(filename, JSON.stringify(state));
+	const command = { requestId: 'pi-focus-live-12345678', sourceId: 'saved-pi', kind: 'open', mode: 'focus', agent: 'pi', identity };
+	const calls = [];
+	const result = await handleCommand(command, {
+		state, context, refreshContext: async () => context, getProcessIdentity: async () => 101,
+		resolveResumeHook: async () => null, resolveTranscript: async () => file,
+		request: async route => route.endsWith('/claim') ? { command: { ...command, status: 'claimed' } } : {},
+		herdrCommand: async args => calls.push(args),
+	});
+	assert.equal(result.outcome, 'focused');
+	assert.deepEqual(calls, [['agent', 'focus', 'w1:p1']]);
+});
+
+test('Pi resume commands are rejected before claim or launch', async () => {
+	const command = { requestId: 'pi-resume-blocked-1234', sourceId: 'saved-pi', kind: 'open', mode: 'resume', agent: 'pi', identity: { terminalId: 'old', sessionId: 'pi-native-session', paneId: 'old-pane', agent: 'pi' } };
+	const state = { bridgeId: 'bridge-test', machine: 'Local', serverSession: 'test', journal: {} };
+	const context = { serverSession: 'test', snapshot: { workspaces: [], tabs: [], panes: [], agents: [], layouts: [] } };
+	let sideEffects = 0;
+	const result = await handleCommand(command, {
+		state, context, refreshContext: async () => context, getProcessIdentity: async () => null,
+		resolveResumeHook: async () => null, resolveTranscript: async () => null,
+		findResumeTarget: async () => ({ agent: 'pi', sessionId: 'pi-native-session', transcriptPath: '/verified/pi.jsonl', cwd: '/verified/project' }),
+		request: async () => { sideEffects++; return {}; }, herdrCommand: async () => { sideEffects++; },
+	});
+	assert.deepEqual(result, { handled: false, reason: 'unsafe-resume-target' });
+	assert.equal(sideEffects, 0);
+});
+
+test('offline history recovery keeps the newest forty genuine events', async (t) => {
+	const dir = await mkdtemp(path.join(os.tmpdir(), 'todos-work-history-cap-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const file = path.join(dir, 'transcript.jsonl');
+	const rows = [];
+	for (let index = 1; index <= 45; index++) {
+		rows.push(codexRecord(index * 2, `user-${index}`, 'user', `User turn ${index}.`));
+		rows.push(codexRecord(index * 2 + 1, `reply-${index}`, 'assistant', `Assistant reply ${index}.`));
+	}
+	await writeFile(file, `${rows.join('\n')}\n`);
+	const target = { sourceId: 'tail-source', agent: 'codex', identity: { sessionId: 'tail-session', agent: 'codex' }, workspace: 'Todos', tab: 'Work', title: 'History tail' };
+	const [recovered] = await recoverOfflineHistory([target], { state: { transcripts: {} }, findTranscript: async () => file });
+	assert.equal(recovered.events.length, 40);
+	assert.equal(recovered.events[0].text, 'User turn 26.');
+	assert.equal(recovered.events.at(-1).text, 'Assistant reply 45.');
 });
 
 function fixtureContext(identity, state = 'idle') {
@@ -645,6 +768,14 @@ test('Codex resume argv identifies only the exact foreground session', async t =
 	assert.equal(inventory[0].events[0].text, 'Track this live session.');
 });
 
+test('Pi resume argv accepts only one exact absolute session transcript path', () => {
+	const process = { pid: 42, name: 'node', argv0: 'pi', argv: ['pi', '--provider', 'ollama', '--model', 'qwen38-27b', '--session', '/sessions/exact.jsonl'] };
+	assert.equal(piResumeTranscriptPath([process], 42), '/sessions/exact.jsonl');
+	assert.equal(piResumeTranscriptPath([{ ...process, pid: 43, argv: ['pi', '--session', 'partial-id'] }], 43), null);
+	assert.equal(piResumeTranscriptPath([{ ...process, pid: 44, argv: ['pi', '--session', '/sessions/one', '--session', '/sessions/two'] }], 44), null);
+	assert.equal(piResumeTranscriptPath([{ ...process, pid: 45, name: 'node', argv0: 'node' }], 45), null);
+});
+
 test('verified Codex resume argv overrides stale native session metadata and links exact offline history', async () => {
 	const priorSource = 'bridge:original-fallback-source';
 	const wantedSession = '01a17779-dfb4-7990-aa0e-3f4a50167249';
@@ -746,6 +877,131 @@ test('a fallback identity can be focused but cannot receive asks without session
 		herdrCommand: async (args) => { assert.deepEqual(args, ['agent', 'focus', 'w1:p1']); },
 	});
 	assert.equal(opened.reason, 'sent');
+});
+
+test('resume open creates one readable tab in the saved workspace and launches the exact session as argv', async (t) => {
+	const { filename } = await withTempState(t);
+	const state = { version: 1, bridgeId: 'bridge-test', machine: 'Local', serverSession: 'test', hookSessions: {}, transcripts: {}, journal: {}, notificationEventIds: [], bootstrapComplete: true };
+	await writeFile(filename, JSON.stringify(state));
+	const command = {
+		requestId: 'resume-request-12345678', sourceId: 'saved-source', kind: 'open', mode: 'resume',
+		agent: 'codex', workspaceId: 'w1', workspace: 'Todos', tab: 'Work', title: 'Brainstorm',
+		identity: { terminalId: 'old-terminal', sessionId: 'native-session', paneId: 'w0:p2', agent: 'codex' },
+	};
+	const context = { serverSession: 'test', snapshot: {
+		workspaces: [{ workspace_id: 'w1', label: 'Todos' }], tabs: [], panes: [], agents: [], layouts: [],
+	} };
+	const calls = [];
+	const results = [];
+	let claims = 0;
+	const request = async (route, options = {}) => {
+		if (route.endsWith('/claim')) { claims++; return { command: { ...command, status: 'claimed' } }; }
+		if (route.endsWith('/result')) { results.push(options.body); return {}; }
+		throw new Error(`Unexpected route ${route}`);
+	};
+	const herdrCommand = async (args) => {
+		calls.push(args);
+		if (args[0] === 'tab' && args[1] === 'create') {
+			assert.ok(args.includes('w1'));
+			assert.ok(args.includes('/verified/project'));
+			assert.ok(args.includes('Work · Brainstorm · 12345678'));
+			context.snapshot.tabs = [{ tab_id: 'w1:t9', workspace_id: 'w1', label: args[args.indexOf('--label') + 1] }];
+			context.snapshot.panes = [{ pane_id: 'w1:p9', terminal_id: 'new-terminal', workspace_id: 'w1', tab_id: 'w1:t9' }];
+			return JSON.stringify({ result: { tab: { tab_id: 'w1:t9', workspace_id: 'w1' }, root_pane: { pane_id: 'w1:p9', terminal_id: 'new-terminal' } } });
+		}
+		if (args[0] === 'agent' && args[1] === 'start') {
+			assert.deepEqual(args.slice(-2), ['resume', 'native-session']);
+			await new Promise(resolve => setTimeout(resolve, 35));
+			context.snapshot.tabs = [{ tab_id: 'w1:t9', workspace_id: 'w1', label: args[args.indexOf('--label') + 1] }];
+			context.snapshot.panes = [{ pane_id: 'w1:p9', terminal_id: 'new-terminal', workspace_id: 'w1', tab_id: 'w1:t9', agent: 'codex', agent_status: 'idle', agent_session: { kind: 'id', value: 'native-session' } }];
+			return '';
+		}
+		return '';
+	};
+	const options = {
+		state, context, base: 'http://127.0.0.1', token: 'fake', request, herdrCommand,
+		refreshContext: async () => context,
+		resolveSession: async () => null,
+		getProcessIdentity: async () => 42,
+		resolveTranscript: async () => null,
+		resolveResumeHook: async (pane) => pane.pane_id === 'w1:p9' ? { sessionId: 'native-session', inferredFromResume: true } : null,
+		findResumeTarget: async () => ({ agent: 'codex', sessionId: 'native-session', transcriptPath: '/verified/session.jsonl', cwd: '/verified/project' }),
+		claimRenewalInterval: 10,
+	};
+	const opened = await handleCommand(command, options);
+	assert.deepEqual(opened, { handled: true, reason: 'sent', outcome: 'resumed' });
+	assert.deepEqual(calls.map(args => args.slice(0, 2)), [['tab', 'create'], ['agent', 'start'], ['agent', 'focus']]);
+	assert.ok(calls[1].includes('native-session'));
+	assert.deepEqual(results, [{ requestId: command.requestId, bridgeId: state.bridgeId, status: 'sent', outcome: 'resumed' }]);
+	assert.equal(state.journal[command.requestId].restore.phase, 'started');
+	assert.ok(claims >= 2, 'long restore work renews the server claim while startup is pending');
+	assert.equal((await handleCommand(command, options)).reason, 'duplicate');
+	assert.equal(calls.length, 3, 'replaying the same open request never launches a second session');
+});
+
+test('resume open focuses the unique already-running native session instead of creating a clone', async (t) => {
+	const { filename } = await withTempState(t);
+	const state = { version: 1, bridgeId: 'bridge-test', machine: 'Local', serverSession: 'test', hookSessions: {}, transcripts: {}, journal: {}, notificationEventIds: [], bootstrapComplete: true };
+	await writeFile(filename, JSON.stringify(state));
+	const command = {
+		requestId: 'resume-live-12345678', sourceId: 'saved-source', kind: 'open', mode: 'resume', agent: 'codex',
+		identity: { terminalId: 'old-terminal', sessionId: 'native-session', paneId: 'old-pane', agent: 'codex' },
+	};
+	const pane = { pane_id: 'new-pane', terminal_id: 'new-terminal', workspace_id: 'w1', tab_id: 'w1:t2', agent: 'codex', agent_status: 'idle', agent_session: { kind: 'id', value: 'native-session' } };
+	const context = { serverSession: 'test', snapshot: { workspaces: [{ workspace_id: 'w1', label: 'Todos' }], tabs: [{ tab_id: 'w1:t2', workspace_id: 'w1', label: 'Existing' }], panes: [pane], agents: [], layouts: [] } };
+	const calls = [];
+	const request = async (route, options = {}) => route.endsWith('/claim') ? { command: { ...command, status: 'claimed' } } : route.endsWith('/result') ? {} : assert.fail(route);
+	const opened = await handleCommand(command, {
+		state, context, base: 'http://127.0.0.1', token: 'fake', request,
+		refreshContext: async () => context,
+		getProcessIdentity: async () => 42,
+		resolveTranscript: async () => null,
+		resolveResumeHook: async (item) => item.pane_id === 'new-pane' ? { sessionId: 'native-session', inferredFromResume: true } : null,
+		findResumeTarget: async () => assert.fail('An exact live session must not scan and relaunch a transcript'),
+		herdrCommand: async (args) => { calls.push(args); },
+	});
+	assert.equal(opened.outcome, 'focused');
+	assert.deepEqual(calls, [['agent', 'focus', 'new-pane']]);
+});
+
+test('ambiguous live native sessions fail without focus, tab creation, or launch', async (t) => {
+	const { filename } = await withTempState(t);
+	const state = { version: 1, bridgeId: 'bridge-test', machine: 'Local', serverSession: 'test', hookSessions: {}, transcripts: {}, journal: {}, notificationEventIds: [], bootstrapComplete: true };
+	await writeFile(filename, JSON.stringify(state));
+	const command = { requestId: 'resume-ambiguous', sourceId: 'saved-source', kind: 'open', mode: 'resume', agent: 'codex', identity: { terminalId: 'old', sessionId: 'native-session', paneId: 'old', agent: 'codex' } };
+	const panes = ['p1', 'p2'].map((pane_id, index) => ({ pane_id, terminal_id: `term-${index}`, workspace_id: 'w1', tab_id: 'w1:t1', agent: 'codex', agent_status: 'idle', agent_session: { kind: 'id', value: 'native-session' } }));
+	const context = { serverSession: 'test', snapshot: { workspaces: [{ workspace_id: 'w1', label: 'Todos' }], tabs: [{ tab_id: 'w1:t1', workspace_id: 'w1', label: 'Work' }], panes, agents: [], layouts: [] } };
+	let calls = 0;
+	const outcome = await handleCommand(command, {
+		state, context, refreshContext: async () => context,
+		getProcessIdentity: async (pane) => pane.pane_id === 'p1' ? 1 : 2,
+		resolveTranscript: async () => null,
+		resolveResumeHook: async (pane) => ({ sessionId: 'native-session', inferredFromResume: true }),
+		request: async () => { calls++; return {}; }, herdrCommand: async () => { calls++; },
+		findResumeTarget: async () => assert.fail('Ambiguity must be rejected before transcript resume'),
+	});
+	assert.equal(outcome.reason, 'ambiguous-native-session');
+	assert.equal(calls, 0);
+});
+
+test('lost open-result acknowledgement is marked unknown and never repeats the focus action', async (t) => {
+	const { filename } = await withTempState(t);
+	const state = { version: 1, bridgeId: 'bridge-test', machine: 'Local', serverSession: 'test', hookSessions: {}, transcripts: {}, journal: {}, notificationEventIds: [], bootstrapComplete: true };
+	await writeFile(filename, JSON.stringify(state));
+	const command = { requestId: 'focus-result-lost', sourceId: 'source', kind: 'open', mode: 'focus', agent: 'codex', identity: { terminalId: 'term', sessionId: 'native-session', paneId: 'w1:p1', agent: 'codex' } };
+	const context = fixtureContext(command.identity);
+	let focused = 0;
+	const options = {
+		state, context, refreshContext: async () => context,
+		getProcessIdentity: async () => 42, resolveTranscript: async () => null,
+		resolveResumeHook: async () => ({ sessionId: 'native-session', inferredFromResume: true }),
+		request: async (route) => { if (route.endsWith('/claim')) return { command: { ...command, status: 'claimed' } }; throw new Error('ack unavailable'); },
+		herdrCommand: async () => { focused++; },
+	};
+	assert.equal((await handleCommand(command, options)).reason, 'unknown');
+	assert.equal(state.journal[command.requestId].status, 'unknown');
+	assert.equal((await handleCommand(command, options)).reason, 'duplicate');
+	assert.equal(focused, 1);
 });
 
 async function withTempState(t) {

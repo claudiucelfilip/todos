@@ -441,7 +441,7 @@ function CardFace({
             {pills.slice(0, 2).map((l) => (
               <LabelPill key={l.id} label={l} />
             ))}
-            <WorkCardStatus cardId={card.id} />
+            <WorkCardStatus cardId={card.id} readOnly={readOnly} />
             {pills.length > 2 && <span className="label-more">+{pills.length - 2}</span>}
             {isDone && card.completedAt && <span className="card-done-date">{relativeDate(card.completedAt)}</span>}
           </div>

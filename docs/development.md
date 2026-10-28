@@ -508,8 +508,20 @@ and **Done**; those stage choices survive bridge refreshes. **Needs attention** 
 **Unread** filter both the board and Notes without changing stages. **Check
 updates** queues a catch-up request only for sessions you select. The bridge may take
 a moment to deliver it; a delivered request does not prove that the agent checked
-project sources. Confirm the agent's reply in the conversation. **Open original** queues
-a focus request for the exact session and does not claim that the agent has replied.
+project sources. Confirm the agent's reply in the conversation. **Open in Herdr**
+focuses the exact live discussion. A closed Codex or Claude discussion offers **Resume in Herdr**
+when the local bridge can verify its native session ID, transcript, and original
+working directory. It creates a new tab in the original workspace, or a new restored
+workspace if that workspace is gone. The original card and history reconnect; a
+follow-up becomes available after the bridge verifies the resumed discussion.
+The card has a compact Open/Resume action too. These actions focus Herdr internally;
+Herdr does not expose an API to raise the host terminal window above the browser.
+Requests show queued, focused, resumed, failed, or unknown from saved bridge receipts.
+An uncertain launch is not retried automatically, and repeated pending resume requests
+cannot start duplicate tabs. Missing, ambiguous, or unsupported local history stays
+unavailable with a reason instead of starting a different discussion.
+Closed-session Pi resume is unavailable until its native session registration can be
+verified after launch; live Pi discussions can still be focused when identified.
 An unread reply from an idle agent sends a reminder through a separate Work ntfy
 topic after one hour, then once a day while it remains unread. The Herdr bridge
 polls that topic and shows the alert on the Mac when desktop notifications are on.

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { lstat, mkdir, open, readFile, realpath, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { collectTranscriptEvents } from '../shared/herdr-transcripts.mjs';
 import { acknowledgeHerdrJournal, appendHerdrJournal, mergeHerdrJournals, runEventDriven } from '../shared/herdr-events.mjs';
+import { findUniqueResumeTranscript, inspectResumeTranscriptPath, resumeArguments, restoreLabel } from '../shared/herdr-restore.mjs';
 
 const execFile = promisify(execFileCallback);
 const HOME = homedir();
@@ -17,6 +18,7 @@ const MAX_API_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_BYTES_PER_TRANSCRIPT_CYCLE = 128 * 1024;
 const LOOP_INTERVAL_MS = 3000;
 const SUPPORTED_TRANSCRIPT_AGENTS = new Set(['claude', 'codex', 'pi']);
+const RESUMABLE_AGENTS = new Set(['claude', 'codex']);
 const MAX_TRANSCRIPT_PATHS_PER_SESSION = 8;
 const MAX_HISTORY_SCAN_BYTES = 32 * 1024 * 1024;
 const MAX_HISTORY_EVENTS = 40;
@@ -231,6 +233,17 @@ export function codexResumeId(processes, processId) {
 	return argv[2];
 }
 
+export function piResumeTranscriptPath(processes, processId) {
+	const process = Array.isArray(processes) ? processes.find((item) => item.pid === processId) : null;
+	const names = [process?.name, process?.argv0].filter(Boolean).map((value) => path.basename(String(value)).toLowerCase());
+	const argv = process?.argv;
+	if (!names.includes('pi') || !Array.isArray(argv) || path.basename(String(argv[0])).toLowerCase() !== 'pi') return null;
+	const indexes = argv.flatMap((value, index) => value === '--session' ? [index] : []);
+	if (indexes.length !== 1 || indexes[0] + 1 >= argv.length) return null;
+	const transcriptPath = argv[indexes[0] + 1];
+	return typeof transcriptPath === 'string' && path.isAbsolute(transcriptPath) ? transcriptPath : null;
+}
+
 async function codexResumeHookForPane(pane, processId) {
 	if (pane.agent !== 'codex' || !processId) return null;
 	const output = await herdr(['pane', 'process-info', '--pane', pane.pane_id]).catch(() => null);
@@ -241,6 +254,25 @@ async function codexResumeHookForPane(pane, processId) {
 	if (!sessionId) return null;
 	const transcriptPath = await exactTranscriptSearch('codex', sessionId);
 	return { sessionId, ...(transcriptPath ? { transcriptPath } : {}), inferredFromResume: true };
+}
+
+async function piResumeHookForPane(pane, processId) {
+	if (pane.agent !== 'pi' || !processId) return null;
+	const output = await herdr(['pane', 'process-info', '--pane', pane.pane_id]).catch(() => null);
+	if (!output) return null;
+	let response;
+	try { response = JSON.parse(output); } catch { return null; }
+	const transcriptPath = piResumeTranscriptPath(response?.result?.process_info?.foreground_processes, processId);
+	if (!transcriptPath) return null;
+	const target = await inspectResumeTranscriptPath('pi', transcriptPath);
+	if (!target || target.transcriptPath !== path.resolve(transcriptPath)) return null;
+	return { sessionId: target.sessionId, transcriptPath: target.transcriptPath, inferredFromResume: true };
+}
+
+async function nativeResumeHookForPane(pane, processId) {
+	if (pane.agent === 'codex') return codexResumeHookForPane(pane, processId);
+	if (pane.agent === 'pi') return piResumeHookForPane(pane, processId);
+	return null;
 }
 
 export function sourceIdFor(bridgeId, serverSession, pane, hook) {
@@ -304,11 +336,11 @@ async function claudeTranscriptHasIdentity(filename, sessionId) {
 	}
 }
 
-async function exactTranscriptSearch(agent, sessionId) {
+export async function exactTranscriptSearch(agent, sessionId, home = HOME) {
 	if (!safeSessionId(sessionId)) return null;
 	const root = agent === 'codex'
-		? path.join(HOME, '.codex', 'sessions')
-		: path.join(HOME, '.pi', 'agent', 'sessions');
+		? path.join(home, '.codex', 'sessions')
+		: path.join(home, '.pi', 'agent', 'sessions');
 	const expectedName = agent === 'codex' ? `-${sessionId}.jsonl` : `_${sessionId}.jsonl`;
 	const pending = [root];
 	let visited = 0;
@@ -357,6 +389,42 @@ async function transcriptFor(pane, hook) {
 	return sessionId ? exactTranscriptSearch(pane.agent, sessionId) : null;
 }
 
+function resumeUnavailableReason(agent, sessionId, transcriptPath) {
+	if (!RESUMABLE_AGENTS.has(agent)) return agent === 'pi'
+		? 'Pi cannot yet be safely reopened from Todos. Open it in Herdr first.'
+		: 'This agent has no supported native resume command';
+	if (!sessionId) return 'Herdr did not provide an exact native session ID';
+	if (!transcriptPath) return 'No local transcript matches this exact session ID';
+	return 'The exact transcript has no valid existing working directory';
+}
+
+async function findResumeTarget(agent, sessionId) {
+	if (!RESUMABLE_AGENTS.has(agent) || !sessionId) return null;
+	return findUniqueResumeTranscript(agent, sessionId);
+}
+
+export async function buildResumeCapabilitySessions(targets, { activeSources = new Set(), activeSessions = [], findTarget = findResumeTarget } = {}) {
+	const sessions = [];
+	const activeNativeKeys = new Set(activeSessions.filter((session) => session.connected && session.identity?.sessionId)
+		.map((session) => `${session.agent || session.identity.agent}\0${session.identity.sessionId}`));
+	for (const target of targets) {
+		const { sourceId, identity, agent } = target;
+		if (activeSources.has(sourceId) || target.transcriptAvailable !== true || !identity?.sessionId || identity.agent !== agent || activeNativeKeys.has(`${agent}\0${identity.sessionId}`)) continue;
+		const resumeTarget = RESUMABLE_AGENTS.has(agent) ? await findTarget(agent, identity.sessionId) : null;
+		sessions.push({
+			sourceId, identity, workspaceId: target.workspaceId, workspace: target.workspace,
+			tabId: target.tabId, tab: target.tab, title: target.title || 'Saved discussion', agent,
+			state: 'offline', connected: false,
+			transcriptAvailable: Boolean(target.transcriptAvailable), historyWindow: target.historyWindow || 'recent',
+			askEnabled: false, askDisabledReason: 'Reconnect this session before sending a request.',
+			resumeEnabled: RESUMABLE_AGENTS.has(agent) && Boolean(resumeTarget),
+			...(!resumeTarget ? { resumeDisabledReason: resumeUnavailableReason(agent, identity.sessionId, null) } : {}),
+			events: [],
+		});
+	}
+	return sessions;
+}
+
 async function processStartedAt(processId) {
 	if (!Number.isInteger(processId) || processId <= 0) return null;
 	try {
@@ -379,7 +447,7 @@ async function hookForPane(state, pane, processId) {
 	return await processStartedAt(processId) === entry.processStartedAt ? entry : null;
 }
 
-export async function buildInventory({ state, context, dryRun = false, readTranscripts = true, getProcessIdentity = processIdentity, resolveTranscript = transcriptFor, resolveResumeHook = codexResumeHookForPane } = {}) {
+export async function buildInventory({ state, context, dryRun = false, readTranscripts = true, getProcessIdentity = processIdentity, resolveTranscript = transcriptFor, resolveResumeHook = nativeResumeHookForPane } = {}) {
 	const snapshot = context.snapshot;
 	state.verifiedPaneIdentities ||= {};
 	const workspaceById = new Map(snapshot.workspaces.map((item) => [item.workspace_id, item]));
@@ -392,7 +460,7 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 		.sort((a, b) => a.pane_id < b.pane_id ? -1 : a.pane_id > b.pane_id ? 1 : 0);
 	for (const pane of panes) {
 		const processId = await getProcessIdentity(pane);
-		const resumeHook = pane.agent === 'codex' ? await resolveResumeHook(pane, processId) : null;
+		const resumeHook = await resolveResumeHook(pane, processId);
 		const hook = resumeHook || await hookForPane(state, pane, processId);
 		const sourceId = sourceIdFor(state.bridgeId, context.serverSession, pane, hook);
 		if (!panesBySource.has(sourceId)) panesBySource.set(sourceId, []);
@@ -405,11 +473,17 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 		const eventById = new Map();
 		const processedPaths = new Set();
 		let transcriptAvailable = false;
+		let resumeTarget = null;
+		let resumePath = null;
 		for (const member of members) {
-			const { pane, hook } = member;
+			const { pane, hook, sessionId: memberSessionId } = member;
 			if (!SUPPORTED_TRANSCRIPT_AGENTS.has(pane.agent)) continue;
 			const transcriptPath = await resolveTranscript(pane, hook);
 			if (!transcriptPath) continue;
+			if (RESUMABLE_AGENTS.has(pane.agent) && !resumeTarget && memberSessionId) {
+				resumeTarget = await findUniqueResumeTranscript(pane.agent, memberSessionId);
+				resumePath = resumeTarget?.transcriptPath || null;
+			}
 			if (!readTranscripts || processedPaths.has(transcriptPath)) {
 				transcriptAvailable = true;
 				continue;
@@ -488,6 +562,8 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 			state: agentState(pane.agent_status),
 			connected: pane.agent_status !== 'offline',
 			transcriptAvailable,
+			resumeEnabled: RESUMABLE_AGENTS.has(pane.agent) && Boolean(resumeTarget),
+			...(!resumeTarget ? { resumeDisabledReason: resumeUnavailableReason(pane.agent, sessionId, resumePath) } : {}),
 			historyWindow: 'recent',
 			events,
 		});
@@ -545,15 +621,19 @@ export async function recoverOfflineHistory(targets, { state, activeSources = ne
 		const file = await findTranscript(agent, sessionId);
 		if (!file) continue;
 		const history = await collectRecentHistory(agent, file, sourceId);
+		const resumeTarget = RESUMABLE_AGENTS.has(agent) ? await findUniqueResumeTranscript(agent, sessionId) : null;
+		const recoveredIdentity = identity.sessionId ? identity : { ...identity, sessionId };
 		state.transcripts[sourceId] = { files: { [file]: {
 			offset: history.offset, partialLine: history.partialLine, lineStart: history.lineStart,
 			discardingLine: history.discardingLine, pendingAssistant: history.pendingAssistant,
 		} }, eventIds: history.events.map((event) => event.id) };
 		recovered.push({
-			sourceId, identity, workspaceId: target.workspaceId, workspace: target.workspace,
+			sourceId, identity: recoveredIdentity, workspaceId: target.workspaceId, workspace: target.workspace,
 			tabId: target.tabId, tab: target.tab, title: target.title, agent,
 			state: 'offline', connected: false, transcriptAvailable: true,
 			askEnabled: false, askDisabledReason: 'Reconnect this session before sending a request.',
+			resumeEnabled: RESUMABLE_AGENTS.has(agent) && Boolean(resumeTarget),
+			...(!resumeTarget ? { resumeDisabledReason: resumeUnavailableReason(agent, sessionId, file) } : {}),
 			historyWindow: 'recent', events: history.events,
 		});
 	}
@@ -763,7 +843,7 @@ export function sameIdentity(expected, actual, kind = 'ask') {
 	return Boolean(actual.sessionId || actual.processId);
 }
 
-export async function currentSessionFor(sourceId, state, context, expectedIdentity, getProcessIdentity = processIdentity, resolveResumeHook = codexResumeHookForPane) {
+export async function currentSessionFor(sourceId, state, context, expectedIdentity, getProcessIdentity = processIdentity, resolveResumeHook = nativeResumeHookForPane) {
 	const pane = context.snapshot.panes.find((item) =>
 		item.pane_id === expectedIdentity?.paneId &&
 		item.terminal_id === expectedIdentity?.terminalId &&
@@ -771,7 +851,7 @@ export async function currentSessionFor(sourceId, state, context, expectedIdenti
 	);
 	if (!pane) return null;
 	const processId = await getProcessIdentity(pane);
-	const resumeHook = pane.agent === 'codex' ? await resolveResumeHook(pane, processId) : null;
+	const resumeHook = await resolveResumeHook(pane, processId);
 	const hook = resumeHook || await hookForPane(state, pane, processId);
 	const sessionId = hook?.inferredFromResume ? hook.sessionId : pane.agent_session?.value || hook?.sessionId;
 	if (sourceIdFor(state.bridgeId, context.serverSession, pane, hook) !== sourceId) return null;
@@ -811,11 +891,21 @@ async function markJournal(requestId, status, state) {
 	});
 }
 
+async function markRestorePlan(requestId, state, restore) {
+	await withStateLock(async (current) => {
+		if (!current.journal[requestId]) throw new Error('Restore request journal is missing');
+		current.journal[requestId].restore = restore;
+		current.journal[requestId].updatedAt = nowIso();
+		Object.assign(state, current);
+	});
+}
+
 function claimMatches(request, original) {
 	if (!request) return true;
 	return request.requestId === original.requestId &&
 		request.sourceId === original.sourceId &&
 		request.kind === original.kind &&
+		(request.mode ?? null) === (original.mode ?? null) &&
 		(request.purpose ?? null) === (original.purpose ?? null) &&
 		(request.message ?? null) === (original.message ?? null) &&
 		sameIdentity(original.identity, request.identity, original.kind);
@@ -828,8 +918,31 @@ async function claimForCommand(command, state, { base, token, request }) {
 	});
 	const claimed = result.command || command;
 	if (!claimMatches(claimed, command)) throw new Error('Claim returned a different command identity');
-	if (result.session?.identity && !sameIdentity(command.identity, result.session.identity, command.kind)) throw new Error('Claimed session identity changed');
+	if (result.session?.identity) {
+		const sameResumeSession = command.kind === 'open' && command.mode === 'resume' &&
+			command.identity?.agent === result.session.identity.agent &&
+			command.identity?.sessionId && command.identity.sessionId === result.session.identity.sessionId;
+		if (!sameResumeSession && !sameIdentity(command.identity, result.session.identity, command.kind)) throw new Error('Claimed session identity changed');
+	}
 	return claimed;
+}
+
+function startClaimRenewal(command, state, { base, token, request }, interval = 20_000) {
+	let failure = null;
+	let pending = Promise.resolve();
+	const timer = setInterval(() => {
+		pending = pending.then(async () => {
+			if (failure) return;
+			try { await claimForCommand(command, state, { base, token, request }); }
+			catch (error) { failure = error; }
+		});
+	}, interval);
+	timer.unref?.();
+	return async () => {
+		clearInterval(timer);
+		await pending;
+		if (failure) throw failure;
+	};
 }
 
 export async function reconcileInterruptedCommands({ state, base, token, request = apiRequest }) {
@@ -852,10 +965,20 @@ export async function handleCommand(command, {
 	request = apiRequest,
 	resolveSession = currentSessionFor,
 	refreshContext,
+	getProcessIdentity = processIdentity,
+	resolveTranscript = transcriptFor,
+	resolveResumeHook = nativeResumeHookForPane,
+	findResumeTarget: resolveResumeTarget = findResumeTarget,
+	claimRenewalInterval = 20_000,
 } = {}) {
 	refreshContext ||= () => getHerdrContext(state.machine);
 	if (!command || !['ask', 'open'].includes(command.kind) || !command.requestId || !command.sourceId) return { handled: false, reason: 'invalid-command' };
 	if (state.journal[command.requestId]) return { handled: false, reason: 'duplicate' };
+	if (command.kind === 'open') return handleOpenCommand(command, {
+		state, context, base, token, herdrCommand, request, resolveSession, refreshContext,
+		getProcessIdentity, resolveTranscript, resolveResumeHook, resolveResumeTarget,
+		claimRenewalInterval,
+	});
 	const currentContext = await refreshContext();
 	const session = await resolveSession(command.sourceId, state, currentContext, command.identity);
 	if (!session || !session.connected) return { handled: false, reason: 'disconnected' };
@@ -866,6 +989,177 @@ export async function handleCommand(command, {
 	const claimedCommand = await claimForCommand(command, state, { base, token, request });
 	await journalClaim(command.requestId, state, claimedCommand);
 	return deliverClaimedCommand(claimedCommand, { state, base, token, herdrCommand, request, resolveSession, refreshContext });
+}
+
+async function postOpenResult(command, { state, request, base, token, status, outcome, error }) {
+	if (status === 'sent') await markJournal(command.requestId, 'sent', state);
+	else await markJournal(command.requestId, status, state);
+	try {
+		await request('/kanban/work/bridge/result', {
+			method: 'POST', base, token,
+			body: { requestId: command.requestId, bridgeId: state.bridgeId, status, ...(outcome ? { outcome } : {}), ...(error ? { error } : {}) },
+		});
+	} catch {
+		if (status === 'sent') {
+			await markJournal(command.requestId, 'unknown', state);
+			return { handled: true, reason: 'unknown' };
+		}
+	}
+	return { handled: true, reason: status === 'sent' ? 'sent' : status, ...(outcome ? { outcome } : {}) };
+}
+
+function nativeTargetMatches(command, session) {
+	return session?.connected && session.identity?.agent === command.identity?.agent &&
+		command.identity?.sessionId && session.identity.sessionId === command.identity.sessionId;
+}
+
+async function findCurrentNativeTargets(command, context, state, deps) {
+	const targets = [];
+	for (const pane of context?.snapshot?.panes || []) {
+		if (String(pane.agent || '').toLowerCase() !== command.identity?.agent || pane.agent_status === 'offline') continue;
+		const processId = await deps.getProcessIdentity(pane);
+		const resumeHook = await deps.resolveResumeHook(pane, processId);
+		const hook = resumeHook || await hookForPane(state, pane, processId);
+		const sessionId = hook?.inferredFromResume ? hook.sessionId : pane.agent_session?.value || hook?.sessionId;
+		if (sessionId !== command.identity?.sessionId) continue;
+		targets.push({
+			identity: {
+				terminalId: pane.terminal_id,
+				sessionId,
+				paneId: pane.pane_id,
+				agent: String(pane.agent).toLowerCase(),
+				...(processId ? { processId: String(processId) } : {}),
+			},
+			state: agentState(pane.agent_status),
+			connected: true,
+		});
+	}
+	return targets.sort((a, b) => panePriority(context.snapshot.panes.find((pane) => pane.pane_id === b.identity.paneId) || {}) - panePriority(context.snapshot.panes.find((pane) => pane.pane_id === a.identity.paneId) || {}));
+}
+
+async function focusExistingTarget(command, session, { state, request, base, token, herdrCommand, refreshContext, deps }) {
+	const latestContext = await refreshContext();
+	const latest = command.identity?.sessionId ? await findCurrentNativeTargets(command, latestContext, state, deps) : [];
+	if (latest.length > 1) return postOpenResult(command, { state, request, base, token, status: 'failed', error: 'Multiple live panes match this exact native session; no pane was focused' });
+	const target = latest[0] || (!command.identity?.sessionId
+		? await deps.resolveSession(command.sourceId, state, latestContext, command.identity)
+		: null);
+	if (!target) {
+		return postOpenResult(command, { state, request, base, token, status: 'failed', error: 'The exact live session changed before focus' });
+	}
+	try {
+		await herdrCommand(['agent', 'focus', target.identity.paneId]);
+		await claimForCommand(command, state, { base, token, request });
+		return postOpenResult(command, { state, request, base, token, status: 'sent', outcome: 'focused' });
+	} catch {
+		return postOpenResult(command, { state, request, base, token, status: 'unknown', error: 'Herdr did not confirm whether the session was focused' });
+	}
+}
+
+function parseCreatedLocation(output, kind) {
+	const response = parseJsonOutput(output, `Herdr ${kind} create`);
+	const result = response?.result;
+	const tab = result?.tab || null;
+	const pane = result?.root_pane || null;
+	if (!tab?.tab_id || !pane?.pane_id || !pane?.terminal_id) throw new Error('Herdr did not return the created tab and root pane IDs');
+	return { workspaceId: result?.workspace?.workspace_id || tab.workspace_id, tabId: tab.tab_id, paneId: pane.pane_id, terminalId: pane.terminal_id };
+}
+
+async function handleOpenCommand(command, deps) {
+	const { state, context, base, token, herdrCommand, request, refreshContext, getProcessIdentity, resolveTranscript, resolveResumeHook, resolveResumeTarget } = deps;
+	const mode = command.mode || 'focus';
+	if (!['focus', 'resume'].includes(mode) || !command.identity?.agent || command.agent && command.agent !== command.identity.agent) {
+		return { handled: false, reason: 'invalid-open-command' };
+	}
+	const agent = command.identity.agent;
+	const sessionId = command.identity.sessionId;
+	const inventoryDeps = { getProcessIdentity, resolveTranscript, resolveResumeHook };
+	let currentContext;
+	try { currentContext = await refreshContext(); }
+	catch { return { handled: false, reason: 'herdr-unavailable' }; }
+	let matches = sessionId ? await findCurrentNativeTargets(command, currentContext, state, inventoryDeps) : [];
+	if (matches.length > 1) return { handled: false, reason: 'ambiguous-native-session' };
+	if (mode === 'focus') {
+		let current = matches[0];
+		if (!current) {
+			current = await deps.resolveSession(command.sourceId, state, currentContext, command.identity);
+			if (current && (!current.connected || !sameIdentity(command.identity, current.identity, 'open'))) current = null;
+		}
+		if (!current) return { handled: false, reason: 'disconnected' };
+		if (sessionId && !nativeTargetMatches(command, current)) return { handled: false, reason: 'identity-changed' };
+		const claimed = await claimForCommand(command, state, { base, token, request });
+		await journalClaim(command.requestId, state, claimed);
+		return focusExistingTarget(command, current, { ...deps, deps: { ...inventoryDeps, resolveSession: deps.resolveSession } });
+	}
+	if (!sessionId || !RESUMABLE_AGENTS.has(agent)) return { handled: false, reason: 'unsafe-resume-target' };
+	if (matches.length === 1) {
+		const claimed = await claimForCommand(command, state, { base, token, request });
+		await journalClaim(command.requestId, state, claimed);
+		return focusExistingTarget(command, matches[0], { ...deps, deps: { ...inventoryDeps, resolveSession: deps.resolveSession } });
+	}
+	let target = await resolveResumeTarget(agent, sessionId);
+	if (!target) return { handled: false, reason: 'resume-transcript-unavailable' };
+	const claimed = await claimForCommand(command, state, { base, token, request });
+	await journalClaim(command.requestId, state, claimed);
+	const stopClaimRenewal = startClaimRenewal(command, state, { base, token, request }, deps.claimRenewalInterval);
+	const requestSuffix = command.requestId.replace(/[^A-Za-z0-9]/g, '').slice(-8);
+	const targetLabel = restoreLabel(command.title, command.requestId);
+	const initialWorkspaceId = command.workspaceId || null;
+	const restore = { phase: 'prepared', agent, sessionId, workspaceId: initialWorkspaceId, label: targetLabel };
+	await markRestorePlan(command.requestId, state, restore);
+	try {
+		currentContext = await refreshContext();
+		matches = await findCurrentNativeTargets(command, currentContext, state, inventoryDeps);
+		if (matches.length > 1) return postOpenResult(command, { state, request, base, token, status: 'failed', error: 'Multiple live panes match this exact native session; no pane was focused' });
+		if (matches.length === 1) return focusExistingTarget(command, matches[0], { ...deps, deps: { ...inventoryDeps, resolveSession: deps.resolveSession } });
+		target = await resolveResumeTarget(agent, sessionId);
+		if (!target) return postOpenResult(command, { state, request, base, token, status: 'failed', error: 'The exact transcript or its working directory is no longer available' });
+		const existingWorkspace = currentContext.snapshot.workspaces.find((workspace) => workspace.workspace_id === initialWorkspaceId);
+		let location;
+		const priorRestore = state.journal[command.requestId]?.restore || restore;
+		const restoredWorkspaceLabel = restoreLabel(`${command.workspace || 'Restored'} · ${command.title || 'Discussion'}`, command.requestId);
+		if (priorRestore.paneId && priorRestore.tabId) {
+			location = { workspaceId: priorRestore.workspaceId, tabId: priorRestore.tabId, paneId: priorRestore.paneId, terminalId: priorRestore.terminalId };
+		} else {
+			const matchingTabs = currentContext.snapshot.tabs.filter((tab) => tab.label === targetLabel &&
+				(!initialWorkspaceId || tab.workspace_id === initialWorkspaceId));
+			if (matchingTabs.length > 1) return postOpenResult(command, { state, request, base, token, status: 'failed', error: 'Multiple restore tabs match this request; no agent was started' });
+			if (matchingTabs.length === 1) {
+				const tab = matchingTabs[0];
+				const pane = currentContext.snapshot.panes.find((candidate) => candidate.tab_id === tab.tab_id);
+				if (pane) location = { workspaceId: tab.workspace_id, tabId: tab.tab_id, paneId: pane.pane_id, terminalId: pane.terminal_id };
+			}
+			if (!location) {
+				await markRestorePlan(command.requestId, state, { ...restore, phase: 'creating' });
+				const output = existingWorkspace
+					? await herdrCommand(['tab', 'create', '--workspace', existingWorkspace.workspace_id, '--cwd', target.cwd, '--label', targetLabel, '--focus'])
+					: await herdrCommand(['workspace', 'create', '--cwd', target.cwd, '--label', restoredWorkspaceLabel, '--focus']);
+				location = parseCreatedLocation(output, existingWorkspace ? 'tab' : 'workspace');
+				await markRestorePlan(command.requestId, state, { ...restore, phase: 'created', ...location });
+			}
+		}
+		if (!location?.paneId || !location?.tabId || !location?.terminalId) throw new Error('Restore tab could not be identified safely');
+		const latestContext = await refreshContext();
+		const latestPane = latestContext.snapshot.panes.find((pane) => pane.pane_id === location.paneId);
+		if (!latestPane || latestPane.terminal_id !== location.terminalId || latestPane.agent) throw new Error('Restore target pane is no longer an empty pane');
+		const resumePlan = { phase: 'starting', ...restore, ...location };
+		await markRestorePlan(command.requestId, state, resumePlan);
+		const agentName = `workrestore-${requestSuffix}`;
+		await herdrCommand(['agent', 'start', agentName, '--kind', agent, '--pane', location.paneId, '--timeout', '60000', '--', ...resumeArguments(target)]);
+		const startedContext = await refreshContext();
+		const started = await findCurrentNativeTargets(command, startedContext, state, inventoryDeps);
+		if (started.length !== 1 || started[0].identity.paneId !== location.paneId) {
+			return postOpenResult(command, { state, request, base, token, status: 'unknown', error: 'Agent start returned without confirming the exact restored session' });
+		}
+		await markRestorePlan(command.requestId, state, { ...resumePlan, phase: 'started' });
+		await herdrCommand(['agent', 'focus', location.paneId]);
+		await claimForCommand(command, state, { base, token, request });
+		return postOpenResult(command, { state, request, base, token, status: 'sent', outcome: 'resumed' });
+	} catch {
+		return postOpenResult(command, { state, request, base, token, status: 'unknown', error: 'Herdr did not confirm whether the saved discussion was resumed' });
+	} finally {
+		await stopClaimRenewal().catch(() => {});
+	}
 }
 
 async function deliverClaimedCommand(command, { state, base, token, herdrCommand, request, resolveSession, refreshContext }) {
@@ -1037,7 +1331,7 @@ export async function runOnce({
 	notificationCommand = herdr,
 	getProcessIdentity = processIdentity,
 	resolveTranscript = transcriptFor,
-	resolveResumeHook = codexResumeHookForPane,
+	resolveResumeHook = nativeResumeHookForPane,
 	base: suppliedBase,
 	token: suppliedToken,
 	skipCommandPolling = false,
@@ -1069,6 +1363,9 @@ export async function runOnce({
 	const history = await request(`/kanban/work/bridge/history-targets?bridgeId=${encodeURIComponent(state.bridgeId)}`, { token, base });
 	reconnectCurrentFallbacks(inventory, history.sessions || []);
 	const activeSources = new Set(inventory.flatMap((session) => [session.sourceId, session.reconnectFromSourceId].filter(Boolean)));
+	const resumeSessions = await buildResumeCapabilitySessions(history.resumeTargets || [], { activeSources, activeSessions: inventory });
+	inventory.push(...resumeSessions);
+	for (const session of resumeSessions) activeSources.add(session.sourceId);
 	inventory.push(...await recoverOfflineHistory(history.sessions || [], { state, activeSources }));
 	const syncResult = await syncInventory(inventory, { state, context, base, token, request });
 	if (state.herdrEvents?.events?.length) await syncHerdrEventJournal({ state, context, base, token, request });

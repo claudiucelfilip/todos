@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { boardColumns, initialBoardSelection, WORK_BOARD_LABELS, belongsToColumn } from '../src/lib/board-columns';
-import { askDisabledReason, canAskSession, canTargetSession, includeDoneForWorkFilter, newWorkRequestId, parseWorkFilter, reuseRequestAttempt, targetDisabledReason, visibleWorkSessions, workFilterStorageKey } from '../src/lib/work-helpers';
+import { askDisabledReason, canAskSession, canTargetSession, includeDoneForWorkFilter, newWorkRequestId, parseWorkFilter, reuseRequestAttempt, shouldPollWorkQuickly, targetDisabledReason, visibleWorkSessions, workFilterStorageKey, workOpenAction, workOpenRequestNotice } from '../src/lib/work-helpers';
 import { isActivityCursorAhead, parseActivityCursor, sourceJournalGapMessage, workActivityReviewKey } from '../src/lib/work-activity';
 
 const connected = {
@@ -23,6 +23,22 @@ assert.equal(canAskSession({ ...connected, askEnabled: false, askDisabledReason:
 assert.equal(askDisabledReason({ ...connected, askEnabled: false, askDisabledReason: 'Read-only session.' }), 'Read-only session.');
 assert.equal(targetDisabledReason({ ...connected, identity: { terminalId: '', paneId: '' } }), 'This session has no stable terminal and pane identity.');
 assert.equal(canTargetSession({ ...connected, connected: false }), false);
+assert.deepEqual(workOpenAction({ openEnabled: true, openMode: 'focus' }), { mode: 'focus', enabled: true, label: 'Open in Herdr', reason: '' });
+assert.deepEqual(workOpenAction({ openEnabled: true, openMode: 'resume' }), { mode: 'resume', enabled: true, label: 'Resume in Herdr', reason: '' });
+assert.deepEqual(workOpenAction({ openEnabled: false, openMode: null, openDisabledReason: 'Bridge offline.' }), { mode: null, enabled: false, label: 'Open in Herdr', reason: 'Bridge offline.' });
+assert.equal(workOpenAction({ openEnabled: false, openMode: 'resume' }).enabled, false, 'the UI does not act on a mode without explicit capability');
+assert.equal(workOpenRequestNotice({ requestId: 'open-1', status: 'queued', mode: 'focus' }), 'Queued', 'pending status comes from the server overview');
+assert.equal(workOpenRequestNotice({ requestId: 'open-2', status: 'sent', mode: 'focus', outcome: 'focused', finishedAt: '2026-10-28T12:00:00.000Z' }, Date.parse('2026-10-28T12:00:02.000Z')), 'Opened in Herdr');
+assert.equal(workOpenRequestNotice({ requestId: 'open-3', status: 'sent', mode: 'resume', outcome: 'focused', finishedAt: '2026-10-28T12:00:00.000Z' }, Date.parse('2026-10-28T12:00:02.000Z')), 'Opened in Herdr', 'a resumed-mode request can report a verified focus if the session was already live');
+assert.equal(workOpenRequestNotice({ requestId: 'open-4', status: 'sent', mode: 'resume', outcome: 'resumed', finishedAt: '2026-10-28T11:59:00.000Z' }, Date.parse('2026-10-28T12:00:00.000Z')), '', 'completed outcomes clear after the short confirmation window');
+const openFinishedAt = '2026-10-28T12:00:00.000Z';
+const pollNow = Date.parse('2026-10-28T12:01:00.000Z');
+assert.equal(shouldPollWorkQuickly([{ connected: false, latestOpenRequest: { requestId: 'open-pending', status: 'queued', mode: 'focus' } }], pollNow), true);
+assert.equal(shouldPollWorkQuickly([{ connected: false, latestOpenRequest: { requestId: 'open-claimed', status: 'claimed', mode: 'resume' } }], pollNow), true);
+assert.equal(shouldPollWorkQuickly([{ connected: false, latestOpenRequest: { requestId: 'open-sent', status: 'sent', mode: 'focus', finishedAt: openFinishedAt } }], pollNow), true);
+assert.equal(shouldPollWorkQuickly([{ connected: true, latestOpenRequest: { requestId: 'open-connected', status: 'sent', mode: 'focus', finishedAt: openFinishedAt } }], pollNow), false);
+assert.equal(shouldPollWorkQuickly([{ connected: false, latestOpenRequest: { requestId: 'open-old', status: 'sent', mode: 'focus', finishedAt: openFinishedAt } }], pollNow + 120_001), false);
+assert.equal(shouldPollWorkQuickly([{ connected: false, latestOpenRequest: { requestId: 'open-failed', status: 'failed', mode: 'resume', finishedAt: openFinishedAt } }], pollNow), false);
 
 const stages = WORK_BOARD_LABELS.map((id, order) => ({ id, name: id, color: '#356859', group: 'Work', flowStage: { order, finished: order === 3 } }));
 assert.deepEqual(initialBoardSelection(true, null, stages), WORK_BOARD_LABELS, 'a new Work room selects its four lanes');

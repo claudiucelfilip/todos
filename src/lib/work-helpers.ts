@@ -5,6 +5,60 @@ export interface WorkTarget {
   askDisabledReason?: string;
 }
 
+export type WorkOpenMode = 'focus' | 'resume';
+export interface WorkOpenCapability {
+  openEnabled?: boolean;
+  openMode?: WorkOpenMode | null;
+  openDisabledReason?: string;
+}
+
+export interface WorkOpenRequestStatus {
+  requestId: string;
+  status: 'queued' | 'claimed' | 'sent' | 'failed' | 'unknown' | 'cancelled';
+  mode: WorkOpenMode;
+  outcome?: 'focused' | 'resumed';
+  error?: string;
+  finishedAt?: string;
+}
+
+export function shouldPollWorkQuickly(
+  sessions: { connected: boolean; latestOpenRequest?: WorkOpenRequestStatus }[],
+  now = Date.now(),
+  sentWindowMs = 120_000,
+): boolean {
+  return sessions.some(({ connected, latestOpenRequest }) => {
+    if (!latestOpenRequest) return false;
+    if (latestOpenRequest.status === 'queued' || latestOpenRequest.status === 'claimed') return true;
+    if (latestOpenRequest.status !== 'sent' || connected || !latestOpenRequest.finishedAt) return false;
+    const finishedAt = Date.parse(latestOpenRequest.finishedAt);
+    return Number.isFinite(finishedAt) && now >= finishedAt && now - finishedAt <= sentWindowMs;
+  });
+}
+
+export function workOpenAction(session: WorkOpenCapability) {
+  const mode = session.openEnabled ? session.openMode ?? null : null;
+  return {
+    mode,
+    enabled: mode !== null,
+    label: mode === 'resume' ? 'Resume in Herdr' : 'Open in Herdr',
+    reason: mode ? '' : session.openDisabledReason || 'This session cannot currently be opened in Herdr.',
+  };
+}
+
+export function workOpenRequestNotice(request?: WorkOpenRequestStatus, now = Date.now(), confirmationMs = 5_000): string {
+  if (!request) return '';
+  if (request.status === 'queued') return 'Queued';
+  if (request.status === 'claimed') return 'Sending to Herdr';
+  if (!request.finishedAt) return '';
+  const finishedAt = Date.parse(request.finishedAt);
+  if (!Number.isFinite(finishedAt) || now < finishedAt || now - finishedAt > confirmationMs) return '';
+  if (request.status === 'sent') return request.outcome === 'resumed' ? 'Resumed in Herdr' : request.outcome === 'focused' ? 'Opened in Herdr' : 'Sent to Herdr';
+  if (request.status === 'failed') return request.error || 'Could not open in Herdr';
+  if (request.status === 'unknown') return 'Herdr did not confirm; check before retrying';
+  if (request.status === 'cancelled') return 'Cancelled';
+  return '';
+}
+
 export interface RequestAttempt { fingerprint: string; requestId: string }
 
 export function visibleWorkSessions<T extends { cardId: string }>(
