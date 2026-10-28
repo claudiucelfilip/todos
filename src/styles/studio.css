@@ -398,7 +398,7 @@ html, body, :root .app { background: var(--variant-canvas) !important; }
 :root .app.phone .dt-sheet.creating { animation:studio-field-expand 400ms var(--ease-drawer) both; }
 :root .app :is(.dt-panel,.dt-sheet) > .dt-scroll { width:100%; max-width:none; min-height:0; margin:0; padding:24px; overflow-x:hidden; overflow-y:auto; flex:1; }
 :root .app :is(.dt-panel,.dt-sheet) .dt-content { width:100%; max-width:none; margin:0; padding:0; display:flex; flex-direction:column; gap:20px; background:transparent; animation:none; transition:none; }
-:root .app :is(.dt-panel,.dt-sheet) .dt-content > .dt-top { height:36px; min-height:36px; padding:0; margin:0; background:transparent; }
+:root .app :is(.dt-panel,.dt-sheet) .dt-content > .dt-top { height:auto; min-height:36px; padding:0; margin:0; background:transparent; }
 :root .app.desktop .dt-panel .dt-top .dt-title-row { flex:1; min-width:0; align-items:center; }
 :root .app.desktop .dt-panel .dt-top .dt-title { min-width:0; margin:0; }
 :root .app.desktop .dt-panel:has(.work-panel) .dt-top {
@@ -413,6 +413,7 @@ html, body, :root .app { background: var(--variant-canvas) !important; }
 :root .app :is(.dt-panel,.dt-sheet) .dt-chips { padding:0; margin:0; gap:8px; }
 :root .app :is(.dt-panel,.dt-sheet) .dt-title,
 :root .app :is(.dt-panel,.dt-sheet) .dt-title:focus { width:100%; min-height:34px; margin:0; padding:0; font:550 26px/34px var(--font-display); background:transparent !important; box-shadow:none !important; border:0 !important; outline:none; }
+:root .app :is(.dt-panel,.dt-sheet) textarea.dt-title { resize:none; overflow:hidden; }
 :root .app :is(.dt-panel,.dt-sheet) .dt-title:focus-visible { outline:2px solid var(--editor-line); outline-offset:4px; }
 :root .app :is(.dt-panel,.dt-sheet) .md-body { width:100%; max-width:none; padding:0; margin:0; }
 :root .app :is(.dt-panel,.dt-sheet) :is(.dt-title,.dt-new,.dt-chip-btn,.dt-remind-btn,.dt-section-title,.dt-row-text,.md-body,.md-h,.md-li,.md-p,.dt-progress,.dt-ask,.dt-esc,.dt-more,.dt-row .ref-open,.dt-row-actions,.md-link,.text-link) { color:var(--editor-ink); }

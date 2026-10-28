@@ -260,6 +260,13 @@ export default function CardDetailPanel({
 
   // ---- title ------------------------------------------------------------------
   const [title, setTitle] = useState(card.title);
+  const titleRef = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const field = titleRef.current;
+    if (!field) return;
+    field.style.height = 'auto';
+    field.style.height = `${field.scrollHeight}px`;
+  }, [title, phone]);
   // A remote rename never overwrites what is being typed: the field follows the card only while it is not focused.
   const titleFocused = useRef(false);
   const titleTyped = useRef(false); // only a title the user typed is saved on blur
@@ -629,10 +636,12 @@ export default function CardDetailPanel({
         {linkify(displayTitle(card))}
       </h2>
     ) : (
-      <input
+      <textarea
+        ref={titleRef}
         className={`dt-title${done ? ' done' : ''}`}
         data-testid="detail-title"
         value={title}
+        rows={1}
         placeholder="Add a title"
         enterKeyHint="done"
         autoCapitalize="sentences"
@@ -649,7 +658,7 @@ export default function CardDetailPanel({
         onKeyDown={(e) => {
           if (isActionEnter(e)) {
             e.preventDefault();
-            (e.target as HTMLInputElement).blur();
+            (e.target as HTMLTextAreaElement).blur();
             bodyRef.current?.focus();
           }
         }}
