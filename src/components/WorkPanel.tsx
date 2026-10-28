@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Card } from '../lib/types';
 import { askDisabledReason, canAskSession, canTargetSession, reuseRequestAttempt, targetDisabledReason, type RequestAttempt } from '../lib/work-helpers';
 import { useWork } from '../lib/work';
@@ -42,8 +42,21 @@ export default function WorkPanel({ card }: { card: Card }) {
   const [error, setError] = useState('');
   const askAttempt = useRef<RequestAttempt | null>(null);
   const openAttempt = useRef<RequestAttempt | null>(null);
+  const lastEventRef = useRef<HTMLElement | null>(null);
   const events = cached?.events ?? [];
   const latestDisplayedSeq = useMemo(() => events.reduce((max, event) => Math.max(max, event.seq), 0), [events]);
+
+  useLayoutEffect(() => {
+    const last = lastEventRef.current;
+    const scroller = last?.closest<HTMLElement>('.dt-scroll');
+    if (!last || !scroller) return;
+    const item = last.getBoundingClientRect();
+    const viewport = scroller.getBoundingClientRect();
+    const topInset = scroller.closest('.dt-panel') ? 76 : 12;
+    scroller.scrollTop += item.height > viewport.height - topInset - 12
+      ? item.top - viewport.top - topInset
+      : item.bottom - viewport.bottom + 12;
+  }, [card.id, latestDisplayedSeq]);
 
   useEffect(() => {
     if (!session) return;
@@ -141,7 +154,7 @@ export default function WorkPanel({ card }: { card: Card }) {
     </form>
     <div className="work-history" aria-label="Conversation">
       <div className="work-history-head"><strong>Conversation</strong><span>{events.length ? `${events.length} updates` : 'No updates yet'}</span></div>
-      {events.map((event) => <article className={`work-event work-event-${event.kind}`} key={event.id} data-seq={event.seq}>
+      {events.map((event, index) => <article ref={index === events.length - 1 ? lastEventRef : undefined} className={`work-event work-event-${event.kind}`} key={event.id} data-seq={event.seq}>
         <div className="work-event-meta"><strong>{event.kind === 'user' ? 'You' : event.kind === 'reply' ? session.agent : event.kind === 'attention' ? 'Needs attention' : 'Update'}</strong><time dateTime={event.at}>{timeLabel(event.at)}</time></div>
         <p>{linkify(event.text)}</p>
         {!!event.links?.some((link) => safeWorkLink(link.url) && !event.text.includes(link.url)) && <ul>{event.links.filter((link) => safeWorkLink(link.url) && !event.text.includes(link.url)).map((link, index) => <li key={`${event.id}-${index}`}><a href={link.url} target="_blank" rel="noopener noreferrer">{link.title || link.url}</a></li>)}</ul>}

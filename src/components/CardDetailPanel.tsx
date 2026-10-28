@@ -623,6 +623,39 @@ export default function CardDetailPanel({
       )}
     </footer>
   );
+  const titleField = <div className="dt-title-row">
+    {ro ? (
+      <h2 className={`dt-title ro-title${done ? ' done' : ''}`} data-testid="detail-title">
+        {linkify(displayTitle(card))}
+      </h2>
+    ) : (
+      <input
+        className={`dt-title${done ? ' done' : ''}`}
+        data-testid="detail-title"
+        value={title}
+        placeholder="Add a title"
+        enterKeyHint="done"
+        autoCapitalize="sentences"
+        maxLength={200}
+        aria-label="Title"
+        onChange={(e) => {
+          titleTyped.current = true;
+          const value = e.target.value.replace(/\n/g, ' ');
+          setTitle(value);
+          store.setTitle(card.id, value);
+        }}
+        onFocus={() => { titleFocused.current = true; }}
+        onBlur={() => { titleFocused.current = false; saveTitle(); }}
+        onKeyDown={(e) => {
+          if (isActionEnter(e)) {
+            e.preventDefault();
+            (e.target as HTMLInputElement).blur();
+            bodyRef.current?.focus();
+          }
+        }}
+      />
+    )}
+  </div>;
   const content = (
     <div
       className={`dt-content ${fade}${dropping ? ' dropping' : ''}`}
@@ -665,6 +698,7 @@ export default function CardDetailPanel({
     >
       <div className="dt-top">
         <Ring card={card} showChecklistProgress readOnly={ro} onClick={() => store.cycleRing(card.id)} />
+        {!phone && titleField}
         {newId.current === card.id && <span className="dt-new mono">{card.kind === 'todo' ? 'New to do' : 'New note'}</span>}
         <div className="dt-top-actions">
           {onAskAssistant && !phone && (
@@ -755,44 +789,7 @@ export default function CardDetailPanel({
       )}
 
       <div className="dt-head">
-        <div className="dt-title-row">
-          {ro ? (
-            <h2 className={`dt-title ro-title${done ? ' done' : ''}`} data-testid="detail-title">
-              {linkify(displayTitle(card))}
-            </h2>
-          ) : (
-            <input
-              className={`dt-title${done ? ' done' : ''}`}
-              data-testid="detail-title"
-              value={title}
-              placeholder="Add a title" // the body shows in full below; its first line is the title elsewhere
-              enterKeyHint="done"
-              autoCapitalize="sentences"
-              maxLength={200}
-              aria-label="Title"
-              onChange={(e) => {
-                titleTyped.current = true;
-                const value = e.target.value.replace(/\n/g, ' ');
-                setTitle(value);
-                store.setTitle(card.id, value);
-              }}
-              onFocus={() => {
-                titleFocused.current = true;
-              }}
-              onBlur={() => {
-                titleFocused.current = false;
-                saveTitle();
-              }}
-              onKeyDown={(e) => {
-                if (isActionEnter(e)) {
-                  e.preventDefault();
-                  (e.target as HTMLInputElement).blur();
-                  bodyRef.current?.focus();
-                }
-              }}
-            />
-          )}
-        </div>
+        {phone && titleField}
         {card.titleBy === 'ai' && card.title && !ro && (
           <span className="dt-ai-chip mono">
             <svg viewBox="0 0 24 24" width="11" height="11" aria-hidden>
