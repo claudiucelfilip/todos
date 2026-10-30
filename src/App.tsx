@@ -1,4 +1,4 @@
-import { boardColumns, initialBoardSelection, WORK_BOARD_LABELS } from './lib/board-columns';
+import { boardColumns, initialBoardSelection, WORK_BOARD_LABELS, isRepeatingCard, REPEATING_COLUMN } from './lib/board-columns';
 import { isQuiet, quietFor } from './lib/seen';
 import { displayTitle } from '../shared/notes.mjs';
 import PhoneSearch from './components/PhoneSearch';
@@ -323,7 +323,8 @@ export default function App() {
     const card = store.cards.find((c) => c.id === id);
     if (card?.draft) return;
     composerTarget.current = null;
-    if (card && view === 'board' && column !== 'todo') changeColumn('todo');
+    const destination = card && isRepeatingCard(card) ? REPEATING_COLUMN : 'todo';
+    if (card && view === 'board' && column !== destination) changeColumn(destination);
   }, [store.cards, view, column, changeColumn]);
   const appRef = useRef<HTMLDivElement>(null);
   const viewSlide = usePhoneViewSlide(appRef);

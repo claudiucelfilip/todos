@@ -1,5 +1,5 @@
 import { cleanBehavior, groupedLabels, settleAutomations } from '../../shared/automations.mjs';
-import { belongsToColumn, workflowColumn } from '../lib/board-columns';
+import { belongsToColumn, workflowColumn, isRepeatingCard, REPEATING_COLUMN, REPEAT_GROUPS } from '../lib/board-columns';
 import { gridOrder } from '../lib/notes-layout';
 import { applyWorkflow, completionLabels, isFlowStage, stageOf, stagesOf, flowGroup, linkedTodo, migrateWorkflow, workflowLabels, isWorkflowLabel } from '../../shared/workflow.mjs';
 // Kanban store — single board, all cards. Status is always derived (§6).
@@ -652,7 +652,8 @@ export const actions = {
   /** A note appears in each column whose label it carries. */
   visibleColumn(status: string): Card[] {
     const workflow = workflowColumn(status);
-    if (workflow) return columnCards(state.board.cards, workflow);
+    if (workflow) return columnCards(state.board.cards, workflow).filter((card) => !isRepeatingCard(card));
+    if (status === REPEATING_COLUMN) return state.board.cards.filter(isRepeatingCard).sort((a, b) => REPEAT_GROUPS.findIndex((group) => group.key === a.remindEvery) - REPEAT_GROUPS.findIndex((group) => group.key === b.remindEvery) || a.order - b.order);
     return state.board.cards.filter((c) => belongsToColumn(c, status)).sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
   },
 

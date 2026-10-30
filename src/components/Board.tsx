@@ -1,5 +1,5 @@
 import { LabelPill } from './Labels';
-import { boardColumns, belongsToColumn, workflowColumn } from '../lib/board-columns';
+import { boardColumns, belongsToColumn, workflowColumn, REPEATING_COLUMN, REPEAT_GROUPS } from '../lib/board-columns';
 import { dotVars, INBOX_FILTER } from '../lib/labels';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
@@ -224,7 +224,7 @@ export default function Board({
       const status = hit.dataset.status!;
       if (target) return { status, beforeId: null, someday: false, parentId: target.dataset.cardId };
       if (isChecklistDropCenter(candidate, x, y)) return { status, beforeId: null, someday: false, blocked: true };
-      if (status === INBOX_FILTER || status === 'archived') return null;
+      if (status === INBOX_FILTER || status === 'archived' || status === REPEATING_COLUMN) return null;
       // To do: below the divider's midline is the Someday region.
       const divider = status === 'todo' ? hit.querySelector<HTMLElement>('.someday-divider') : null;
       const dr = divider?.getBoundingClientRect();
@@ -500,6 +500,7 @@ export default function Board({
     if (!mode) return;
     const touch = phone || mode === 'long-press';
     const t = e.target as HTMLElement;
+    if (t.closest('.column[data-status="repeating"]')) return;
     if (t.closest('button, input, textarea, a, .composer, .card-face.exiting')) return;
     const art = t.closest<HTMLElement>('article[data-card-id]');
     if (!art) return;
@@ -708,6 +709,7 @@ function Column({
   const store = useStore();
   const { labels, readOnly } = store;
   const isTodo = status === 'todo';
+  const [collapsedCadences, setCollapsedCadences] = useState<string[]>([]);
   // Someday open/closed is per device and shared with keyboard nav; `mounted` lags a collapse until its spring ends.
   const { somedayOpen, setSomedayOpen } = store;
   const [mounted, setMounted] = useState(somedayOpen);
@@ -859,7 +861,17 @@ function Column({
       </header>
 
       <div className="column-body">
-        {region(present, false)}
+        {status === REPEATING_COLUMN ? REPEAT_GROUPS.map((group) => {
+          const members = present.filter((entry) => entry.item.remindEvery === group.key);
+          if (!members.length) return null;
+          const collapsed = collapsedCadences.includes(group.key);
+          return <section className="repeat-cadence" key={group.key}>
+            <button className="repeat-cadence-head" aria-expanded={!collapsed} onClick={() => setCollapsedCadences((old) => collapsed ? old.filter((key) => key !== group.key) : [...old, group.key])}>
+              <span>{group.name}</span><span className="mono">{members.length}</span><span aria-hidden>{collapsed ? '+' : '−'}</span>
+            </button>
+            {!collapsed && region(members, false)}
+          </section>;
+        }) : region(present, false)}
         {showEmpty && (
           <p className="column-empty">
             {q ? 'No matches' : phone ? 'Nothing here' : readOnly && isTodo ? shareCopy.emptyTodo : empty}

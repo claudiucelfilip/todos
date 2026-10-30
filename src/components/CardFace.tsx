@@ -106,7 +106,7 @@ function CardFace({
     return () => clearTimeout(timer);
   }, [card.items]);
   const faceStatus = columnLabel
-    ? columnLabel.startsWith('workflow:') ? columnLabel.slice(9) : columnLabel.startsWith('work:') ? card.status : 'todo'
+    ? columnLabel.startsWith('workflow:') ? columnLabel.slice(9) : columnLabel.startsWith('work:') || columnLabel === 'repeating' ? card.status : 'todo'
     : card.status;
   const isDone = faceStatus === 'done';
 
@@ -419,6 +419,7 @@ function CardFace({
         {(
           <div className="card-meta mono">
             <ReminderBadge card={card} />
+            {columnLabel === 'repeating' && <span className="repeat-stage">{card.status === 'doing' ? 'Doing' : 'To do'}</span>}
             {card.repeat && <span className="repeat">↻</span>}
             {refs > 0 && (
               <span className="card-refs">
