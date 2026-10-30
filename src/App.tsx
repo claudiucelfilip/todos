@@ -314,7 +314,7 @@ export default function App() {
     setView('board', false);
     if (t !== 'archived') changeColumn(t);
   };
-  const selectedColumns = boardColumns(store.labels, store.labelFilter).map((c) => c.status);
+  const selectedColumns = boardColumns(store.labels, store.labelFilter).filter((c) => c.status !== REPEATING_COLUMN).map((c) => c.status);
   const boardTabs = selectedColumns.length ? selectedColumns : ['board-empty'];
   const phoneIndex = phoneArchived ? boardTabs.length : Math.max(0, boardTabs.indexOf(column));
   useEffect(() => {
@@ -323,7 +323,8 @@ export default function App() {
     const card = store.cards.find((c) => c.id === id);
     if (card?.draft) return;
     composerTarget.current = null;
-    const destination = card && isRepeatingCard(card) ? REPEATING_COLUMN : 'todo';
+    if (card && isRepeatingCard(card)) window.dispatchEvent(new Event('repeating:open'));
+    const destination = 'todo';
     if (card && view === 'board' && column !== destination) changeColumn(destination);
   }, [store.cards, view, column, changeColumn]);
   const appRef = useRef<HTMLDivElement>(null);

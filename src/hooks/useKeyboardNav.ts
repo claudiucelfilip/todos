@@ -105,7 +105,7 @@ export function useKeyboardNav(opts: {
         return;
       }
 
-      const columns = boardColumns(state.board.labels, state.labelFilter).map((c) => c.status);
+      const columns = boardColumns(state.board.labels, state.labelFilter).filter((c) => c.status !== 'repeating' || document.querySelector('.repeat-drawer')).map((c) => c.status);
       const focusedColumn = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>('.column')?.dataset.status;
       const sel = o.selectedId ? columns.flatMap((c) => actions.visibleColumn(c)).find((c) => c.id === o.selectedId) : undefined;
       const col = focusedColumn && columns.includes(focusedColumn) ? focusedColumn : columns.find((c) => sel && actions.visibleColumn(c).some((x) => x.id === sel.id)) ?? columns[0];

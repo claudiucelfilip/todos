@@ -1,4 +1,22 @@
 /* Studio: shared reading geometry with independently colored glass layers. */
+.repeat-edge-tab { position:fixed; top:calc(var(--header-h,84px) + 28px); left:0; z-index:35; width:44px; min-height:72px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:7px; padding:10px 6px; border:1px solid var(--line); border-left:0; border-radius:0 8px 8px 0; background:var(--variant-canvas); color:var(--studio-accent); cursor:pointer; }
+.repeat-edge-tab span { font:500 11px/15px var(--font-ui); }
+:root .app.desktop .board:has(.repeat-edge-tab) > .columns { padding-left:28px; }
+.repeat-drawer-backdrop { position:fixed; inset:var(--header-h,84px) 0 0; z-index:54; border:0; background:rgb(0 0 0 / 25%); animation:repeat-shade-in 200ms ease-out both; }
+.repeat-drawer { position:fixed; top:var(--header-h,84px); bottom:0; left:0; z-index:55; width:min(350px,90vw); padding:0 22px 24px; overflow-y:auto; background:var(--variant-canvas); color:var(--ink); box-shadow:var(--glass-shadow-float); animation:repeat-drawer-in 200ms var(--ease-drawer) both; }
+.repeat-drawer .column { width:100%; height:auto; min-height:0; }
+.repeat-drawer .column-header { padding-top:22px; padding-right:34px; }
+.repeat-drawer .column-body { overflow:visible; }
+.repeat-drawer-close { position:absolute; right:20px; top:22px; z-index:1; width:32px; height:32px; border:1px solid var(--line); background:transparent; color:var(--ink); font:400 24px/28px var(--font-ui); cursor:pointer; }
+.repeat-overlay.closing { pointer-events:none; }
+.repeat-overlay.closing .repeat-drawer { animation:repeat-drawer-out 150ms ease-out both; }
+.repeat-overlay.closing .repeat-drawer-backdrop { animation:repeat-shade-out 150ms ease-out both; }
+@keyframes repeat-drawer-in { from { transform:translateX(-100%); opacity:0; } to { transform:translateX(0); opacity:1; } }
+@keyframes repeat-drawer-out { from { transform:translateX(0); opacity:1; } to { transform:translateX(-100%); opacity:0; } }
+@keyframes repeat-shade-in { from { opacity:0; } to { opacity:1; } }
+@keyframes repeat-shade-out { from { opacity:1; } to { opacity:0; } }
+@media(prefers-reduced-motion:reduce) { .repeat-drawer,.repeat-drawer-backdrop,.repeat-overlay.closing .repeat-drawer,.repeat-overlay.closing .repeat-drawer-backdrop { animation:none; } }
+@media(max-width:899px) { :root .app.phone .repeat-edge-tab { top:var(--header-h,60px); width:38px; min-height:44px; height:44px; gap:1px; padding:3px; border-radius:0; border:0; } :root .app.phone .phone-column-list { padding-left:38px; } :root .app.phone .repeat-edge-tab svg { width:18px; height:18px; } }
 .repeat-cadence { display:grid; gap:10px; }
 .repeat-cadence-head { display:flex; align-items:center; gap:8px; width:100%; padding:10px 0; border:0; border-bottom:1px solid var(--line); background:transparent; color:var(--ink); font:600 12px/18px var(--font-ui); cursor:pointer; text-align:left; }
 .repeat-cadence-head > :last-child { margin-left:auto; color:var(--studio-accent); }

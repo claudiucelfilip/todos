@@ -3,6 +3,8 @@ import { boardColumns, belongsToColumn, workflowColumn, REPEATING_COLUMN, REPEAT
 import { dotVars, INBOX_FILTER } from '../lib/labels';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import { createPortal } from 'react-dom';
+import { useDropdownPresence } from '../hooks/useDropdownPresence';
 import type { Card, CardStatus } from '../lib/types';
 import { actions, state, useStore } from '../hooks/useStore';
 import { checklistDropTarget, isChecklistDropCenter, markChecklistDrop } from '../lib/card-drop';
@@ -48,6 +50,10 @@ const EDGE_PX = 24;
 const EDGE_SWAP_MS = 500;
 const EXIT_MS = 200;
 const TAB_HOLD_MS = 500;
+
+function RepeatIcon() {
+  return <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5" /><path d="M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1" /></svg>;
+}
 
 interface DragOver {
   parentId?: string;
@@ -98,6 +104,25 @@ export default function Board({
   const store = useStore();
   const work = useWork();
   const rootRef = useRef<HTMLElement>(null);
+  const repeatTrigger = useRef<HTMLButtonElement>(null);
+  const repeatClose = useRef<HTMLButtonElement>(null);
+  const [repeatOpen, setRepeatOpen] = useState(false);
+  const repeatPresence = useDropdownPresence(repeatOpen);
+  const closeRepeating = useCallback(() => { setRepeatOpen(false); repeatTrigger.current?.focus({ preventScroll: true }); }, []);
+  useEffect(() => {
+    const open = () => setRepeatOpen(true);
+    window.addEventListener('repeating:open', open);
+    return () => window.removeEventListener('repeating:open', open);
+  }, []);
+  useEffect(() => {
+    if (repeatPresence.mounted && repeatOpen) repeatClose.current?.focus({ preventScroll: true });
+  }, [repeatPresence.mounted, repeatOpen]);
+  useEffect(() => {
+    if (!repeatOpen) return;
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.stopPropagation(); closeRepeating(); } };
+    window.addEventListener('keydown', escape, true);
+    return () => window.removeEventListener('keydown', escape, true);
+  }, [repeatOpen, closeRepeating]);
   const resizeAnimations = useRef<Animation[]>([]);
   const beforeColumns = phone ? [] : Array.from(
     rootRef.current?.querySelectorAll<HTMLElement>('.column') ?? [],
@@ -125,6 +150,7 @@ export default function Board({
   const filter = store.labelFilter;
   const columnOf = store.visibleColumn;
   const visible = boardColumns(store.labels, filter);
+  const boardVisible = visible.filter((col) => col.status !== REPEATING_COLUMN);
   const ORDER = visible.map((c) => c.status);
   const workColumn = (status: string) => columnOf(status).filter((card) => work.passesFilter(card.id));
   const shownCounts = Object.fromEntries(visible.map((c) => [c.status, workColumn(c.status).length]));
@@ -597,17 +623,25 @@ export default function Board({
           else if (s === 'notes') onShowNotes?.();
           else if (s !== 'archived') onColumnChange(s);
         }}
-        columns={visible}
+        columns={boardVisible}
         counts={shownCounts}
         archived={showArchivedGroup ? archivedMatches.length : null}
       />}
+      {visible.some((col) => col.status === REPEATING_COLUMN) && <button ref={repeatTrigger} type="button" className="repeat-edge-tab" aria-label={`Open Repeating, ${shownCounts[REPEATING_COLUMN] || 0} cards`} aria-expanded={repeatOpen} onClick={() => setRepeatOpen(true)}><RepeatIcon /><span>{shownCounts[REPEATING_COLUMN] || 0}</span></button>}
+      {repeatPresence.mounted && createPortal(<div className={`repeat-overlay${repeatPresence.closing ? ' closing' : ''}`}>
+        <button className="repeat-drawer-backdrop" aria-label="Close Repeating" onClick={closeRepeating} />
+        <aside className="repeat-drawer" aria-label="Repeating reminders">
+          <button ref={repeatClose} className="repeat-drawer-close" type="button" aria-label="Collapse Repeating" onClick={closeRepeating}>‹</button>
+          <Column status={REPEATING_COLUMN} label="Repeating" empty="Cards with repeating reminders appear here." cards={workColumn(REPEATING_COLUMN)} statusOf={statusOf} belongs={(id) => { const card = cardOf(id); return !!card && belongsToColumn(card, REPEATING_COLUMN); }} columnOrder={ORDER} query={query} openCardId={openCardId} selectedId={selectedId} onSelect={onSelect} onOpenCard={(id, restore) => { setRepeatOpen(false); onOpenCard(id, restore); }} phone={false} slide={null} drag={null} shake={false} hint={null} archivedCount={archivedCount} onOpenArchive={onOpenArchive} />
+        </aside>
+      </div>, document.querySelector('.app') || document.body)}
       <div
         className="columns"
-        style={!phone ? { gridTemplateColumns: `repeat(${Math.max(1, visible.length + (showArchivedGroup ? 1 : 0))}, minmax(280px, 1fr))`, overflowX: 'auto' } : undefined}
+        style={!phone ? { gridTemplateColumns: `repeat(${Math.max(1, boardVisible.length + (showArchivedGroup ? 1 : 0))}, minmax(280px, 1fr))`, overflowX: 'auto' } : undefined}
         onScrollCapture={phone ? onPhoneScroll : undefined}
       >
         {!visible.length && <section className="column board-empty" data-status="board-empty" {...awayProps('board-empty')}><p className="empty mono">Select labels to add Board columns.</p></section>}
-        {visible.map((col) => (
+        {boardVisible.map((col) => (
           <Column
             key={col.status}
             status={col.status}
@@ -844,7 +878,7 @@ function Column({
       {...paneProps}
     >
       <header className={cx('column-header', shake && 'shake')}>
-        <h2 className="column-label">{phone ? <LabelPill label={labels.find((l) => l.id === (workflowColumn(status) ? `workflow:${status}` : status)) ?? { id: status, name: label, color: '#6B7480' }} /> : <><span className="column-dot" style={dotVars(labels.find((l) => l.id === (workflowColumn(status) ? `workflow:${status}` : status))?.color || '#6B7480')} />{label}</>}</h2>
+        <h2 className="column-label">{status === REPEATING_COLUMN ? <><RepeatIcon />{label}</> : phone ? <LabelPill label={labels.find((l) => l.id === (workflowColumn(status) ? `workflow:${status}` : status)) ?? { id: status, name: label, color: '#6B7480' }} /> : <><span className="column-dot" style={dotVars(labels.find((l) => l.id === (workflowColumn(status) ? `workflow:${status}` : status))?.color || '#6B7480')} />{label}</>}</h2>
         <span className="mono column-count" data-testid={`count-${status}`}>
           <Roll value={active.length} />
         </span>
