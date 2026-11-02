@@ -447,7 +447,7 @@ async function hookForPane(state, pane, processId) {
 	return await processStartedAt(processId) === entry.processStartedAt ? entry : null;
 }
 
-export async function buildInventory({ state, context, dryRun = false, readTranscripts = true, getProcessIdentity = processIdentity, resolveTranscript = transcriptFor, resolveResumeHook = nativeResumeHookForPane } = {}) {
+export async function buildInventory({ state, context, dryRun = false, readTranscripts = true, getProcessIdentity = processIdentity, resolveTranscript = transcriptFor, resolveResumeHook = nativeResumeHookForPane, onTranscriptBacklog = () => {} } = {}) {
 	const snapshot = context.snapshot;
 	state.verifiedPaneIdentities ||= {};
 	const workspaceById = new Map(snapshot.workspaces.map((item) => [item.workspace_id, item]));
@@ -501,6 +501,7 @@ export async function buildInventory({ state, context, dryRun = false, readTrans
 						maxBytes: MAX_BYTES_PER_TRANSCRIPT_CYCLE,
 					});
 				transcriptAvailable = true;
+				if (delta.hasMore) onTranscriptBacklog();
 				if (delta.bootstrap || delta.truncated) {
 					const historicalReplies = delta.events
 						.filter((event) => event.kind === 'reply')
@@ -1353,7 +1354,8 @@ export async function runOnce({
 	}
 	const wasBootstrapped = state.bootstrapComplete;
 	const existingTranscriptSources = new Set(Object.keys(state.transcripts));
-	const inventory = await buildInventory({ state, context, dryRun, getProcessIdentity, resolveTranscript, resolveResumeHook });
+	let hasMore = false;
+	const inventory = await buildInventory({ state, context, dryRun, getProcessIdentity, resolveTranscript, resolveResumeHook, onTranscriptBacklog: () => { hasMore = true; } });
 	rememberVerifiedPaneIdentities(state, inventory);
 	if (dryRun) {
 		return { bridgeId: state.bridgeId, machine: state.machine, serverSession: context.serverSession, sessions: inventory.length, transcripts: inventory.filter((session) => session.transcriptAvailable).length, events: inventory.reduce((count, session) => count + session.events.length, 0) };
@@ -1395,7 +1397,7 @@ export async function runOnce({
 		await pollCommands({ state, context, base, token, request, resolveSession, refreshContext: () => getContext(state.machine), herdrCommand });
 		await persistStateChanges(state);
 	}
-	return { bridgeId: state.bridgeId, sessions: inventory.length };
+	return { bridgeId: state.bridgeId, sessions: inventory.length, hasMore };
 }
 
 export async function pollBridgeCommandsOnce({ request = apiRequest, getContext = getHerdrContext, herdrCommand = herdr } = {}) {
@@ -1457,6 +1459,7 @@ async function run() {
 		runCycle: async () => {
 			const result = await runOnce({ skipCommandPolling: true });
 			process.stdout.write(`${JSON.stringify({ at: nowIso(), ...result })}\n`);
+			return result;
 		},
 		pollCycle: () => pollBridgeCommandsOnce(),
 		getPaneIds: async () => {

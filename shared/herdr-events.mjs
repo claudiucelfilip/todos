@@ -224,6 +224,7 @@ export async function runEventDriven({
 	appendEvent,
 	signal,
 	debounceMs = 250,
+	catchupMs = 500,
 	reconcileMs = 30_000,
 	pollMs = 3_000,
 	reconnectMs = 500,
@@ -238,8 +239,13 @@ export async function runEventDriven({
 	let streamGeneration = 0;
 	let restartSubscription = false;
 	let restartAt = 0;
+	let catchupAt = Infinity;
 	const cycle = async () => {
-		try { await runCycle(); } catch (error) { onError(error); }
+		catchupAt = Infinity;
+		try {
+			const result = await runCycle();
+			if (result?.hasMore) catchupAt = Date.now() + catchupMs;
+		} catch (error) { onError(error); }
 	};
 	const poll = async () => {
 		try { await pollCycle?.(); } catch (error) { onError(error); }
@@ -276,6 +282,11 @@ export async function runEventDriven({
 	let lastPoll = Date.now();
 	while (!signal?.aborted) {
 		await sleep(100);
+		// Drain accepted transcript chunks without waiting for another Herdr lifecycle event.
+		if (Date.now() >= catchupAt) {
+			catchupAt = Infinity;
+			pendingCycle = pendingCycle.then(cycle);
+		}
 		if (restartSubscription && Date.now() >= restartAt) {
 			restartSubscription = false;
 			clearTimeout(timer);

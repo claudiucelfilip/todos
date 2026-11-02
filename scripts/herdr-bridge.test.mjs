@@ -229,6 +229,48 @@ function codexRecord(ordinal, id, role, text, timestamp = fallbackTime) {
 	});
 }
 
+test('terminal formatting in any transcript cannot reject the complete bridge inventory', async t => {
+	const dir = await mkdtemp(path.join(os.tmpdir(), 'herdr-control-text-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const work = createWorkStore({ file: path.join(dir, 'work.json'), now: () => new Date(fallbackTime) });
+	const text = 'Before \u001b[2mdim\u001b[22m\ttext\nline\r\nend\u0000\u0007\u0008\u000b\u000c\u000e\u001f\u007f';
+	const expected = 'Before dim\ttext\nline\r\nend';
+	const parsers = {
+		claude: role => parseClaudeRecord({ type: role, uuid: `claude-${role}`, timestamp: fallbackTime, message: { role, content: [{ type: 'text', text }], stop_reason: 'end_turn' } }),
+		codex: role => parseCodexRecord(JSON.parse(codexRecord(1, `codex-${role}`, role, text))),
+		pi: role => parsePiRecord({ type: 'message', id: `pi-${role}`, timestamp: fallbackTime, message: { role, content: [{ type: 'text', text }], stopReason: 'stop' } }),
+	};
+	const sessions = Object.entries(parsers).map(([agent, parse]) => ({
+		sourceId: agent, identity: { paneId: `${agent}-pane`, terminalId: `${agent}-terminal`, agent },
+		workspace: 'Local', tab: 'Work', title: agent, agent, state: 'idle', connected: true,
+		transcriptAvailable: true, askEnabled: true, events: ['user', 'assistant'].map(parse),
+	}));
+	const payload = { bridgeId: 'control-test', machine: 'Local', serverSession: 'server', completeInventory: true, sessions };
+	work.sync({ ...payload, sessions: sessions.map(s => ({ ...s, events: [] })) });
+	const result = work.sync(payload);
+	assert.equal(result.sessions.length, 3);
+	for (const session of result.sessions) {
+		assert.equal(session.connected, true);
+		assert.equal(session.latestRequest, expected);
+		assert.equal(session.summary, expected);
+		assert.equal(session.unread, 1);
+	}
+	assert.equal(work.sync(payload).eventsAdded.length, 0, 'sanitized replay keeps stable event identity');
+});
+
+test('a pending Claude reply saved before cleanup is safe when it settles', async t => {
+	const dir = await mkdtemp(path.join(os.tmpdir(), 'herdr-pending-controls-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const file = path.join(dir, 'transcript.jsonl');
+	await writeFile(file, '');
+	const pending = { id: 'saved-reply', kind: 'reply', text: '\u001b[2mSaved reply\u001b[22m', at: fallbackTime, links: [] };
+	const result = await collectTranscriptEvents('claude', file, { sourceId: 'saved', previousState: { offset: 0 }, pendingAssistant: pending, settled: true });
+	assert.equal(result.events[0].text, 'Saved reply');
+	assert.equal(result.events[0].id, pending.id);
+	assert.equal(result.pendingAssistant, null);
+	assert.equal(pending.text, '\u001b[2mSaved reply\u001b[22m', 'cleanup does not mutate the saved cursor');
+});
+
 test('recovers recent local history for a known offline session without a Herdr pane', async t => {
 	const dir = await mkdtemp(path.join(os.tmpdir(), 'todos-work-history-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
@@ -1259,6 +1301,70 @@ test('fake Work API integration syncs transcript replies, prompts once, focuses,
 	assert.equal(replacedAfterClaim[0].reason, 'identity-changed-before-send');
 	assert.equal(work.conversation(card.cardId).commands.find((command) => command.requestId === 'replace-after-claim').status, 'failed');
 	assert.equal(herdrCalls.length, 2);
+});
+
+test('active transcript backlogs catch up in bounded fair cycles without waiting for lifecycle events', async t => {
+	const { directory, filename } = await withTempState(t);
+	const files = [path.join(directory, 'large.jsonl'), path.join(directory, 'healthy.jsonl')];
+	for (const [i, file] of files.entries()) await writeFile(file, `${codexRecord(i, `initial-${i}`, 'user', 'Initial prompt.')}\n`);
+	const identity = { terminalId: 'large-terminal', sessionId: 'large-session', paneId: 'w1:p1', agent: 'codex' };
+	const context = fixtureContext(identity, 'working');
+	context.snapshot.panes.push({ ...context.snapshot.panes[0], pane_id: 'w1:p2', terminal_id: 'healthy-terminal', agent_session: { kind: 'id', value: 'healthy-session' } });
+	const work = createWorkStore({ file: path.join(directory, 'work.json') });
+	const dependencies = {
+		request: inMemoryWorkRequest(work), getContext: async () => context,
+		getProcessIdentity: async () => null, resolveResumeHook: async () => null,
+		resolveTranscript: async pane => files[pane.pane_id === 'w1:p1' ? 0 : 1],
+		base: new URL('http://127.0.0.1'), token: 'fixture', skipCommandPolling: true,
+	};
+	await runOnce(dependencies);
+	const toolRow = size => `${JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', output: 'x'.repeat(size) } })}\n`;
+	await appendFile(files[0], toolRow(730_000) + toolRow(70_000).repeat(8) + `${codexRecord(10, 'after-large', 'user', 'Prompt after large output.')}\n`);
+	await appendFile(files[1], `${codexRecord(11, 'healthy-new', 'user', 'Healthy session prompt.')}\n`);
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), 4000);
+	t.after(() => clearTimeout(timeout));
+	const errors = [];
+	let cycles = 0, polls = 0, finalResult;
+	let prior = JSON.parse(await readFile(filename, 'utf8'));
+	await runEventDriven({
+		runCycle: async () => {
+			finalResult = await runOnce(dependencies); cycles++;
+			const current = JSON.parse(await readFile(filename, 'utf8'));
+			for (const [source, transcript] of Object.entries(current.transcripts)) for (const [file, cursor] of Object.entries(transcript.files)) {
+				assert.ok(cursor.offset - prior.transcripts[source].files[file].offset <= 128 * 1024, 'each session keeps its per-cycle read limit');
+			}
+			prior = current;
+			const sessions = work.overview().sessions;
+			if (cycles === 1) assert.ok(sessions.some(s => s.latestRequest === 'Healthy session prompt.'), 'another session is not starved by the backlog');
+			if (cycles === 2) await appendFile(files[0], toolRow(20_000) + `${codexRecord(12, 'active-new', 'user', 'Latest active prompt.')}\n`);
+			if (!finalResult.hasMore && sessions.some(s => s.latestRequest === 'Latest active prompt.')) controller.abort();
+			return finalResult;
+		},
+		pollCycle: async () => { polls++; }, getPaneIds: async () => [], subscribe: () => ({ close() {} }), appendEvent: async () => {},
+		signal: controller.signal, catchupMs: 1, reconcileMs: 60_000, pollMs: 5,
+		sleep: ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 5))), onError: error => errors.push(error),
+	});
+	assert.deepEqual(errors, []);
+	assert.ok(cycles > 2 && cycles < 20);
+	assert.ok(polls > 0, 'commands keep polling while transcripts catch up');
+	assert.equal(finalResult.hasMore, false);
+	const session = work.overview().sessions.find(s => s.identity.sessionId === 'large-session');
+	assert.equal(session.latestRequest, 'Latest active prompt.');
+	assert.equal(work.conversation(session.cardId).events.filter(e => e.kind === 'note').length, 1, 'one oversized record produces one gap');
+});
+
+test('failed catch-up cycles wait for normal recovery rather than retrying rapidly', async () => {
+	const controller = new AbortController();
+	let cycles = 0, errors = 0;
+	const timeout = setTimeout(() => controller.abort(), 100);
+	try {
+		await runEventDriven({ runCycle: async () => { if (++cycles === 1) return { hasMore: true }; throw new Error('unavailable'); }, getPaneIds: async () => [], appendEvent: async () => {},
+			subscribe: () => ({ close() {} }), signal: controller.signal, catchupMs: 1, reconcileMs: 60_000,
+			sleep: ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 5))), onError: () => { errors++; } });
+	} finally { clearTimeout(timeout); }
+	assert.equal(cycles, 2);
+	assert.equal(errors, 1);
 });
 
 test('notifications use only server-confirmed new replies and skip bootstrap history', async (t) => {

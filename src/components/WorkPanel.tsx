@@ -67,7 +67,9 @@ export function WorkCardStatus({ cardId, readOnly = false }: { cardId: string; r
   return <span className={`work-card-state${session.needsYou ? ' needs-you' : ''}`} title={`${session.agent} · ${stateLabel(session.state)}${session.unread ? ` · ${session.unread} unread` : ''}`}>
     <span className="work-card-dot" aria-hidden="true" />
     <strong className="work-card-agent">{session.agent}</strong>
-    <span>{session.needsYou ? 'Needs attention' : session.unread ? `${session.unread} unread` : stateLabel(session.state)}</span>
+    <span>{stateLabel(session.state)}</span>
+    {session.needsYou && <span>Needs attention</span>}
+    {session.unread > 0 && <span className="work-card-unread">{session.unread} unread</span>}
     {preview && <span className="work-card-preview" title={preview}>{preview}</span>}
     {!readOnly && openAction.enabled && openMode && <button type="button" className="work-card-open" onPointerDown={(event) => event.stopPropagation()} onClick={openDiscussion} disabled={opening} aria-label={`${openAction.label}: ${session.title || session.agent}`} title={openMode === 'resume' ? 'Resume this session in Herdr' : 'Open this session in Herdr'}>{opening ? 'Queueing…' : openMode === 'resume' ? 'Resume' : 'Open'}</button>}
     {openNotice && <span className="work-card-open-queued">{openNotice}</span>}

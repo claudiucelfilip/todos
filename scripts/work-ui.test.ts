@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { boardColumns, initialBoardSelection, WORK_BOARD_LABELS, belongsToColumn } from '../src/lib/board-columns';
+import { boardColumns, initialBoardSelection, WORK_BOARD_LABELS, belongsToColumn, REPEATING_COLUMN } from '../src/lib/board-columns';
 import { askDisabledReason, canAskSession, canTargetSession, includeDoneForWorkFilter, newWorkRequestId, parseWorkFilter, reuseRequestAttempt, shouldPollWorkQuickly, targetDisabledReason, visibleWorkSessions, workFilterStorageKey, workOpenAction, workOpenRequestNotice } from '../src/lib/work-helpers';
 import { isActivityCursorAhead, parseActivityCursor, sourceJournalGapMessage, workActivityReviewKey } from '../src/lib/work-activity';
 
@@ -67,7 +67,7 @@ assert.deepEqual(visibleWorkSessions(
   [{ cardId: 'todo' }, { cardId: 'done' }, { cardId: 'archived' }, { cardId: 'deleted' }],
   [{ id: 'todo' }, { id: 'done' }, { id: 'archived', archivedAt: '2026-10-27T00:00:00Z' }],
 ), [{ cardId: 'todo' }, { cardId: 'done' }], 'toolbar targets include Done cards and exclude archived or missing cards');
-const lanes = boardColumns(stages, WORK_BOARD_LABELS);
+const lanes = boardColumns(stages, WORK_BOARD_LABELS).filter((lane) => lane.status !== REPEATING_COLUMN);
 const workCards = stages.map((stage, index) => ({ id: `work-${index}`, labels: [stage.id], archivedAt: null, draft: false }));
 assert.deepEqual(lanes.map((lane) => workCards.filter((card) => belongsToColumn(card as never, lane.status)).map((card) => card.id)), [['work-0'], ['work-1'], ['work-2'], ['work-3']], 'one session card appears in each Work lane');
 

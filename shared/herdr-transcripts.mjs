@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { open, stat } from 'node:fs/promises';
+import { stripVTControlCharacters } from 'node:util';
 
 export const MAX_TRANSCRIPT_READ_BYTES = 512 * 1024;
 export const MAX_TRANSCRIPT_LINE_BYTES = 256 * 1024;
@@ -25,7 +26,8 @@ function textFromContent(content, allowedTypes = new Set(['text', 'output_text']
 }
 
 function cleanText(text) {
-	return text.replace(/\u0000/g, '').replace(/<image\b[^>]*>\s*(?:<\/image>)?/gi, '[image]').trim().slice(0, MAX_EVENT_TEXT);
+	// Terminal formatting must not make the server reject every session in the batch.
+	return stripVTControlCharacters(text).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').replace(/<image\b[^>]*>\s*(?:<\/image>)?/gi, '[image]').trim().slice(0, MAX_EVENT_TEXT);
 }
 
 function hasSyntheticMarkers(text) {
@@ -266,6 +268,10 @@ export async function collectTranscriptEvents(agent, filePath, options = {}) {
 	);
 	const events = [];
 	let pendingAssistant = options.pendingAssistant ?? null;
+	if (pendingAssistant) {
+		const text = cleanText(pendingAssistant.text);
+		pendingAssistant = text ? { ...pendingAssistant, text, links: extractLinks(text) } : null;
+	}
 	for (const line of delta.lines) {
 		if (agent === 'claude') {
 			let record;
