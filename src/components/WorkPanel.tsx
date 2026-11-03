@@ -167,7 +167,8 @@ export default function WorkPanel({ card }: { card: Card }) {
       setError((cause as Error).message);
     }).finally(() => setBusy(false));
   };
-  const commands = cached?.commands ?? [];
+  const commands = (cached?.commands ?? []).filter(command =>
+    command.kind !== 'open' || command.status !== 'sent' || !command.outcome);
   const openAction = workOpenAction(session);
   const openReason = openAction.reason;
   const askReason = askDisabledReason(session);
