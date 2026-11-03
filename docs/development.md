@@ -504,8 +504,17 @@ precedence over stale Herdr metadata, and old pending requests are not replayed.
 
 Working sessions are placed in **In progress**; other new sessions start in
 **Following**. Move cards manually among **To do**, **In progress**, **Following**,
-and **Done**; those stage choices survive bridge refreshes. **Needs attention** and
-**Unread** filter both the board and Notes without changing stages. **Check
+and **Done**; those stage choices survive bridge refreshes.
+
+Work also has a **Discussions** view beside Board and Notes (⌘/Ctrl+3). Browse by
+workspace or tab, search captured requests and replies, or use **Read unread** to
+keep a fixed reading queue while marking replies read. Read markers leave workflow
+stages unchanged. **Kept close** bookmarks stay in this browser, scoped to the current
+account and Work room. Visible Discussions refreshes every five seconds and when
+the window regains focus; saved conversations remain available when the bridge is offline.
+Discussion label filters are separate from the Board's column selection.
+
+**Needs attention** and **Unread** filter all three views without changing stages. **Check
 updates** queues a catch-up request only for sessions you select. The bridge may take
 a moment to deliver it; a delivered request does not prove that the agent checked
 project sources. Confirm the agent's reply in the conversation. **Open in Herdr**

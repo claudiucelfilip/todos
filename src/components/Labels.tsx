@@ -364,6 +364,7 @@ export function LabelPicker({
 
 interface FilterProps {
   columnMode?: boolean;
+  includeFinished?: boolean;
   labels: Label[];
   active: string[];
   onChange(ids: string[]): void;
@@ -372,7 +373,7 @@ interface FilterProps {
 }
 
 /** Top bar: "Labels" (· n when filtering) opening the Labels menu (§11.11). */
-export function LabelFilter({ labels, active, onChange, phone, onOpenSettings, columnMode }: FilterProps) {
+export function LabelFilter({ labels, active, onChange, phone, onOpenSettings, columnMode, includeFinished = false }: FilterProps) {
   const [open, setOpen] = useState(false);
   const presence = useDropdownPresence(open);
   const btn = useRef<HTMLButtonElement>(null);
@@ -397,7 +398,7 @@ export function LabelFilter({ labels, active, onChange, phone, onOpenSettings, c
       </button>
       {presence.mounted &&
         createPortal(
-          <LabelsMenu phone={phone} closing={presence.closing} columnMode={columnMode} trigger={btn} labels={labels} active={!columnMode && !active.length ? [...labels.filter(l => !finishedStage(l)).map(l => l.id), INBOX_FILTER] : active} onChange={ids => onChange(!columnMode && !ids.length ? [NOTES_NONE_FILTER] : ids)} onClose={close} onOpenSettings={onOpenSettings} />,
+          <LabelsMenu phone={phone} closing={presence.closing} columnMode={columnMode} trigger={btn} labels={labels} active={!columnMode && !active.length ? [...labels.filter(l => includeFinished || !finishedStage(l)).map(l => l.id), INBOX_FILTER] : active} onChange={ids => onChange(!columnMode && !ids.length ? [NOTES_NONE_FILTER] : ids)} onClose={close} onOpenSettings={onOpenSettings} />,
           document.querySelector('.app') ?? document.body,
         )}
     </div>

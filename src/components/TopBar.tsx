@@ -1,6 +1,6 @@
 import Rooms from './Rooms';
 import { GearIcon, MoreIcon } from './Icons';
-import { currentAccount } from '../lib/account';
+import { currentAccount, currentRoom } from '../lib/account';
 // §4.1 board header: "Board", mono date, mono counter (+ offline hint), search (§4.4), settings.
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal, flushSync } from 'react-dom';
@@ -87,8 +87,10 @@ interface Props {
   phone: boolean;
   searchOpen: boolean;
   onSearchOpenChange(v: boolean): void;
-  view?: 'board' | 'notes';
-  onViewChange?(v: 'board' | 'notes'): void;
+  view?: 'board' | 'notes' | 'discussions';
+  onViewChange?(v: 'board' | 'notes' | 'discussions'): void;
+  discussionLabelFilter?: string[];
+  onDiscussionLabelFilterChange?(ids: string[]): void;
   /** Enter or a click on a search result opens that card. */
   onOpenCard?(id: string): void;
   /** §11.20.7: the sparkle shows the selected look while the assistant is open. */
@@ -110,6 +112,8 @@ export default function TopBar({
   onSearchOpenChange,
   view = 'board',
   onViewChange,
+  discussionLabelFilter = [],
+  onDiscussionLabelFilterChange,
   onOpenCard,
   assistantOpen = false,
   children,
@@ -117,8 +121,8 @@ export default function TopBar({
   const store = useStore();
   const { cards, counts, labels, readOnly } = store;
   // §11.11: the Board and Notes each keep their own filter.
-  const labelFilter = view === 'notes' ? store.notesFilter : store.labelFilter;
-  const setLabelFilter = view === 'notes' ? store.setNotesFilter : store.setLabelFilter;
+  const labelFilter = view === 'discussions' ? discussionLabelFilter : view === 'notes' ? store.notesFilter : store.labelFilter;
+  const setLabelFilter = view === 'discussions' ? onDiscussionLabelFilterChange || (() => {}) : view === 'notes' ? store.setNotesFilter : store.setLabelFilter;
   const { open } = counts();
   const now = new Date();
   // v5 §1: Notes holds every note and every open to do; Inbox = unlabelled notes.
@@ -155,12 +159,12 @@ export default function TopBar({
   const searchBox = useRef<HTMLDivElement>(null);
   // Results in the phone list's order: notes, then To do, Doing, Done.
   const rank = (c: (typeof cards)[number]) => (c.kind === 'note' ? 0 : c.status === 'todo' ? 1 : c.status === 'doing' ? 2 : 3);
-  const results = query.trim()
+  const results = query.trim() && view !== 'discussions'
     ? cards.filter((c) => !c.archivedAt && searchMatches(c, query, labels)).sort((a, b) => rank(a) - rank(b))
     : [];
   const [hit, setHit] = useState(0);
   const [searchFocused, setSearchFocused] = useState(false);
-  const searchPresence = useDropdownPresence(searchFocused && !!query.trim());
+  const searchPresence = useDropdownPresence(view !== 'discussions' && searchFocused && !!query.trim());
   const lastSearch = useRef({ query, results });
   if (query.trim()) lastSearch.current = { query, results };
   useEffect(() => setHit(0), [query]);
@@ -192,7 +196,7 @@ export default function TopBar({
         className="search-input"
         type="search"
         placeholder="Search"
-        aria-label="Search cards"
+        aria-label={view === 'discussions' ? 'Search discussions' : 'Search cards'}
         data-testid="search"
         value={query}
         autoCapitalize="none"
@@ -238,9 +242,10 @@ export default function TopBar({
     </div>
   );
 
+  const views = currentRoom()?.work ? ['board', 'notes', 'discussions'] as const : ['board', 'notes'] as const;
   const viewSwitch = onViewChange && (
-    <div className="view-switch seg" role="radiogroup" aria-label="View" style={{ ['--n' as string]: 2, ['--i' as string]: view === 'board' ? 0 : 1 }}>
-      {(['board', 'notes'] as const).map((v) => (
+    <div className="view-switch seg" role="radiogroup" aria-label="View" style={{ ['--n' as string]: views.length, ['--i' as string]: view === 'board' ? 0 : view === 'notes' ? 1 : 2 }}>
+      {views.map((v) => (
         <button
           key={v}
           type="button"
@@ -248,10 +253,11 @@ export default function TopBar({
           aria-checked={view === v}
           className={view === v ? 'on' : ''}
           data-testid={`view-${v}`}
-          title={v === 'board' ? 'Board · ⌘1' : 'Notes · ⌘2'}
+          data-view-key={v}
+          title={v === 'board' ? 'Board · ⌘1' : v === 'notes' ? 'Notes · ⌘2' : 'Discussions · ⌘3'}
           onClick={() => onViewChange(v)}
         >
-          {v === 'board' ? 'Board' : 'Notes'}
+          {v === 'board' ? 'Board' : v === 'notes' ? 'Notes' : 'Discussions'}
           {!phone && v === 'notes' && stale > 0 && (
             <span className="mono view-stale" title={`${stale} in Inbox older than 3 days`}>
               {stale}
@@ -315,7 +321,7 @@ export default function TopBar({
         )}
         {!phone && (
           <LabelFilter
-            columnMode={view === 'board'}
+            columnMode={view === 'board'} includeFinished={view === 'discussions'}
             labels={labels}
             active={labelFilter}
             onChange={setLabelFilter}
@@ -331,7 +337,7 @@ export default function TopBar({
             </button>
           )}
           {phone && (
-            <LabelFilter columnMode={view === 'board'} labels={labels} active={labelFilter} onChange={setLabelFilter} phone onOpenSettings={onOpenSettings} />
+            <LabelFilter columnMode={view === 'board'} includeFinished={view === 'discussions'} labels={labels} active={labelFilter} onChange={setLabelFilter} phone onOpenSettings={onOpenSettings} />
           )}
           {phone && (
             <button
@@ -403,6 +409,7 @@ export default function TopBar({
                   >
                     Settings
                   </button>
+                  {currentRoom()?.work && !readOnly && <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onOpenAssistant(); }}>Assistant</button>}
                   <button
                     type="button"
                     role="menuitem"

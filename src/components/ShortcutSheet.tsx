@@ -1,6 +1,7 @@
 // §7.12 — the "?" shortcut sheet. Esc closes wherever focus is (D7).
 import { useRef } from 'react';
 import { useDialog } from './SettingsPanel';
+import { currentRoom } from '../lib/account';
 const ROWS: [string, string][] = [
   ['↑ ↓ ← →', 'Select cards'],
   ['Enter', 'Open the selected card'],
@@ -29,7 +30,7 @@ export default function ShortcutSheet({ onClose }: { onClose(): void }) {
           <button className="mono shortcut-esc" onClick={onClose}>esc</button>
         </div>
         <dl className="shortcut-list">
-          {ROWS.map(([k, v]) => (
+          {[...ROWS, ...(currentRoom()?.work ? [['⌘3', 'Discussions']] as [string, string][] : [])].map(([k, v]) => (
             <div key={k} className="shortcut-row">
               <dt className="mono">{k}</dt>
               <dd>{v}</dd>

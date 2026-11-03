@@ -12,6 +12,9 @@ export interface WorkSession {
   agent: string;
   workspace: string;
   tab: string;
+  bridgeId?: string;
+  workspaceId?: string;
+  tabId?: string;
   identity: { paneId?: string; terminalId?: string; sessionId?: string };
   askEnabled?: boolean;
   askDisabledReason?: string;
@@ -80,7 +83,7 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
   return result as T;
 }
 
-export function WorkProvider({ children }: { children: ReactNode }) {
+export function WorkProvider({ children, following = false }: { children: ReactNode; following?: boolean }) {
   const account = currentAccount();
   const room = currentRoom();
   const roomWork = !!room?.work;
@@ -130,9 +133,16 @@ export function WorkProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!roomWork) return;
-    const timer = window.setInterval(() => void refresh(), quickPoll ? 2000 : 30000);
-    return () => window.clearInterval(timer);
-  }, [roomWork, scopeKey, refresh, quickPoll]);
+    const update = () => { if (document.visibilityState === 'visible') void refresh(); };
+    const timer = window.setInterval(update, quickPoll ? 2000 : following ? 5000 : 30000);
+    window.addEventListener('focus', update);
+    document.addEventListener('visibilitychange', update);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', update);
+      document.removeEventListener('visibilitychange', update);
+    };
+  }, [roomWork, scopeKey, refresh, quickPoll, following]);
 
   const conversation = useCallback(async (cardId: string, force = false) => {
     if (!force && conversationsRef.current[cardId]) return conversationsRef.current[cardId];
