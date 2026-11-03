@@ -96,7 +96,26 @@ export default function WorkPanel({ card }: { card: Card }) {
 
   useLayoutEffect(() => {
     const scroller = historyScrollRef.current;
-    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    if (!scroller) return;
+    const outer = scroller.closest<HTMLElement>('.dt-scroll');
+    const footer = outer?.parentElement?.querySelector<HTMLElement>(':scope > .dt-foot');
+    const revealLatest = () => {
+      const footerHeight = Math.ceil(footer?.getBoundingClientRect().height || 0);
+      scroller.style.setProperty('--work-footer-height', `${footerHeight}px`);
+      const focused = document.activeElement;
+      if (focused && outer?.contains(focused) && focused.matches('input, textarea, [contenteditable="true"]')) return;
+      scroller.scrollTop = scroller.scrollHeight;
+      if (!outer) return;
+      const bottom = Math.min(outer.getBoundingClientRect().bottom, footerHeight ? footer!.getBoundingClientRect().top : Infinity);
+      const overlap = scroller.getBoundingClientRect().bottom - bottom;
+      if (overlap > 0) outer.scrollTop += Math.ceil(overlap);
+    };
+    revealLatest();
+    const observer = new ResizeObserver(revealLatest);
+    observer.observe(scroller);
+    if (outer) observer.observe(outer);
+    if (footer) observer.observe(footer);
+    return () => observer.disconnect();
   }, [card.id, latestDisplayedSeq]);
 
   useEffect(() => {

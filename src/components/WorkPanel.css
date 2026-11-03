@@ -34,7 +34,7 @@
 .work-queued-row button { flex: none; border: 0; background: transparent; color: var(--work-muted); font: 500 11px/16px var(--font-ui); cursor: pointer; }
 .work-history { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
 .work-history-head { flex: none; }
-.work-history-list { display: grid; align-content: start; gap: 8px; max-height: min(42vh, 360px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.work-history-list { display: grid; align-content: start; gap: 8px; max-height: min(42vh, 360px); padding-bottom: var(--work-footer-height, 0px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .work-history-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; color: var(--ink); font-size: 12px; }
 .work-history-head span { color: var(--work-muted); font: 400 10px/15px var(--font-mono); }
 .work-event, .work-command-error { padding: 10px 12px; border: 1px solid var(--work-border); border-radius: var(--r-control); background: var(--work-surface); }
