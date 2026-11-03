@@ -518,7 +518,9 @@ Discussion label filters are separate from the Board's column selection.
 updates** queues a catch-up request only for sessions you select. The bridge may take
 a moment to deliver it; a delivered request does not prove that the agent checked
 project sources. Confirm the agent's reply in the conversation. **Open in Herdr**
-focuses the exact live discussion. A closed Codex or Claude discussion offers **Resume in Herdr**
+focuses the exact live discussion. The bridge keeps a command connection open so
+clicks reach Herdr without waiting for transcript sync or notification checks.
+Repeated Open clicks share the pending request. A closed Codex or Claude discussion offers **Resume in Herdr**
 when the local bridge can verify its native session ID, transcript, and original
 working directory. It creates a new tab in the original workspace, or a new restored
 workspace if that workspace is gone. The original card and history reconnect; a

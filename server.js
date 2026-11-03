@@ -502,6 +502,21 @@ const WORK_ROOM = process.env.WORK_ENABLED === '1' ? accounts.ensureWork(WORK_OW
 const WORK_TOKEN = WORK_ROOM ? loadSecret(path.join(DATA_DIR, 'work-bridge-token')) : '';
 const workStore = WORK_ROOM ? createWorkStore({ file: path.join(DATA_DIR, 'rooms', WORK_ROOM.id, 'work.json') }) : null;
 const workCatchupInflight = new Map();
+const workCommandWaiters = new Set();
+
+function waitForWorkCommand(req, milliseconds) {
+  return new Promise(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      workCommandWaiters.delete(finish);
+      req.socket.removeListener('close', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, milliseconds);
+    workCommandWaiters.add(finish);
+    req.socket.once('close', finish);
+  });
+}
 
 function activityCursorParam(url, name, required = false) {
   const raw = url.searchParams.get(name);
@@ -602,7 +617,15 @@ async function workRoute(req, url, json) {
         through: activityCursorParam(url, 'through'),
         limit: activityCursorParam(url, 'limit') ?? 100,
       }));
-      if (p === '/kanban/work/bridge/commands') return json(workStore.commands(url.searchParams.get('bridgeId')));
+      if (p === '/kanban/work/bridge/commands') {
+        const bridgeId = url.searchParams.get('bridgeId');
+        const wait = Number(url.searchParams.get('wait') || 0);
+        if (!Number.isSafeInteger(wait) || wait < 0 || wait > 25000) throw new WorkError(400, 'invalid_input', 'wait must be between 0 and 25000 milliseconds');
+        const commands = workStore.commands(bridgeId);
+        if (commands.commands.length || !wait) return json(commands);
+        await waitForWorkCommand(req, wait);
+        return json(workStore.commands(bridgeId));
+      }
       if (p === '/kanban/work/bridge/history-targets') return json({
         sessions: workStore.bridgeHistoryTargets(url.searchParams.get('bridgeId')),
         resumeTargets: workStore.bridgeResumeTargets(url.searchParams.get('bridgeId')),
@@ -630,7 +653,9 @@ async function workRoute(req, url, json) {
       };
       const method = methods[p];
       if (!method) return json({ error: 'not_found' }, 404);
-      return json(workStore[method](body));
+      const result = workStore[method](body);
+      if (['open', 'ask', 'check'].includes(method)) for (const wake of workCommandWaiters) wake();
+      return json(result);
     });
   } catch (error) {
     if (error instanceof WorkError) return json({ error: error.message, code: error.code }, error.status || 400);

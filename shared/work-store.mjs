@@ -1096,6 +1096,10 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 			if (selectedMode === 'focus') {
 				liveSession(card);
 				if (!card.identity.paneId || !card.identity.terminalId) fail(409, 'unsafe_target', 'This session does not have a safe pane identity');
+				const pending = Object.values(data.commands).find(command => command.cardId === card.cardId
+					&& command.kind === 'open' && command.mode === 'focus' && ['queued', 'claimed'].includes(command.state)
+					&& command.serverSession === card.serverSession && identityKey(command.identity) === identityKey(card.identity));
+				if (pending) return { requestId: pending.requestId, status: pending.state, mode: 'focus' };
 			} else if (selectedMode === 'resume') {
 				if (card.connected && card.state !== 'offline') fail(409, 'unsafe_target', 'This session is already open in Herdr');
 				if (card.serverSession !== connection.serverSession || !card.resumeEnabled || !card.identity.sessionId) {

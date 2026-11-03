@@ -216,6 +216,17 @@ export function subscribeHerdrEvents({ socketPath, paneIds = [], onEvent, onStat
 	};
 }
 
+export async function runCommandLoop({ pollCycle, signal, retryMs = 1000, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), onError = () => {} }) {
+	while (!signal?.aborted) {
+		let delay = 100;
+		try {
+			const results = await pollCycle();
+			if (results?.some(result => !result.handled || result.reason === 'busy-deferred')) delay = retryMs;
+		} catch (error) { onError(error); delay = retryMs; }
+		if (!signal?.aborted) await sleep(delay);
+	}
+}
+
 export async function runEventDriven({
 	runCycle,
 	pollCycle,

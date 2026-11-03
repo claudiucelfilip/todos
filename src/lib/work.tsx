@@ -134,7 +134,7 @@ export function WorkProvider({ children, following = false }: { children: ReactN
   useEffect(() => {
     if (!roomWork) return;
     const update = () => { if (document.visibilityState === 'visible') void refresh(); };
-    const timer = window.setInterval(update, quickPoll ? 2000 : following ? 5000 : 30000);
+    const timer = window.setInterval(update, quickPoll ? 500 : following ? 5000 : 30000);
     window.addEventListener('focus', update);
     document.addEventListener('visibilitychange', update);
     return () => {

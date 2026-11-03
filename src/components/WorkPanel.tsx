@@ -32,6 +32,7 @@ export function WorkCardStatus({ cardId, readOnly = false }: { cardId: string; r
   const [openError, setOpenError] = useState('');
   const [now, setNow] = useState(Date.now);
   const openRequest = session?.latestOpenRequest;
+  const pendingOpen = openRequest?.status === 'queued' || openRequest?.status === 'claimed';
   useEffect(() => {
     setNow(Date.now());
     if (!openRequest?.finishedAt || ['queued', 'claimed'].includes(openRequest.status)) return;
@@ -53,7 +54,7 @@ export function WorkCardStatus({ cardId, readOnly = false }: { cardId: string; r
   const openDiscussion = async (event: React.MouseEvent<HTMLButtonElement>) => {
     event.preventDefault();
     event.stopPropagation();
-    if (!openAction.enabled || !openMode || opening) return;
+    if (!openAction.enabled || !openMode || opening || pendingOpen) return;
     const attempt = reuseRequestAttempt(openAttempt.current, `open:${cardId}:${openMode}`, newWorkRequestId);
     openAttempt.current = attempt;
     setOpening(true);
@@ -71,7 +72,7 @@ export function WorkCardStatus({ cardId, readOnly = false }: { cardId: string; r
     {session.needsYou && <span>Needs attention</span>}
     {session.unread > 0 && <span className="work-card-unread">{session.unread} unread</span>}
     {preview && <span className="work-card-preview" title={preview}>{preview}</span>}
-    {!readOnly && openAction.enabled && openMode && <button type="button" className="work-card-open" onPointerDown={(event) => event.stopPropagation()} onClick={openDiscussion} disabled={opening} aria-label={`${openAction.label}: ${session.title || session.agent}`} title={openMode === 'resume' ? 'Resume this session in Herdr' : 'Open this session in Herdr'}>{opening ? 'Queueing…' : openMode === 'resume' ? 'Resume' : 'Open'}</button>}
+    {!readOnly && openAction.enabled && openMode && <button type="button" className="work-card-open" onPointerDown={(event) => event.stopPropagation()} onClick={openDiscussion} disabled={opening || pendingOpen} aria-label={`${openAction.label}: ${session.title || session.agent}`} title={openMode === 'resume' ? 'Resume this session in Herdr' : 'Open this session in Herdr'}>{opening || pendingOpen ? 'Opening…' : openMode === 'resume' ? 'Resume' : 'Open'}</button>}
     {openNotice && <span className="work-card-open-queued">{openNotice}</span>}
     {openError && <span className="work-card-open-error" role="alert">{openError}</span>}
     <span className="sr-only" aria-live="polite">{openNotice}</span>
@@ -82,6 +83,7 @@ export default function WorkPanel({ card }: { card: Card }) {
   const work = useWork();
   const session = work.sessions.find((item) => item.cardId === card.id);
   const cached = work.cachedConversation(card.id);
+  const pendingOpen = session?.latestOpenRequest?.status === 'queued' || session?.latestOpenRequest?.status === 'claimed';
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -107,7 +109,7 @@ export default function WorkPanel({ card }: { card: Card }) {
     void load();
     const timer = window.setInterval(() => void load(), 20000);
     return () => { live = false; window.clearInterval(timer); };
-  }, [card.id, !!session, work.conversation]);
+  }, [card.id, !!session, session?.latestOpenRequest?.requestId, session?.latestOpenRequest?.status, work.conversation]);
 
   if (!work.roomWork || !session) return null;
   const run = async (task: () => Promise<unknown>, success: string) => {
@@ -133,7 +135,7 @@ export default function WorkPanel({ card }: { card: Card }) {
     }).finally(() => setBusy(false));
   };
   const open = () => {
-    if (busy) return;
+    if (busy || pendingOpen) return;
     const openAction = workOpenAction(session);
     if (!openAction.enabled || !openAction.mode) { setError(openAction.reason); return; }
     const mode = openAction.mode;
@@ -142,7 +144,6 @@ export default function WorkPanel({ card }: { card: Card }) {
     setBusy(true); setError(''); setNotice('');
     void work.openInHerdr(card.id, attempt.requestId, mode).then(() => {
       openAttempt.current = null;
-      setNotice(`${mode === 'resume' ? 'Resume' : 'Open'} request queued for this session.`);
     }).catch((cause) => {
       setError((cause as Error).message);
     }).finally(() => setBusy(false));
@@ -171,7 +172,7 @@ export default function WorkPanel({ card }: { card: Card }) {
       </dl>
     </details>
     <div className="work-panel-actions">
-      <button type="button" className="work-button work-primary" disabled={busy || !openAction.enabled || !openAction.mode} title={openReason || (openAction.mode === 'resume' ? 'Resume this saved session in Herdr' : 'Open this session in Herdr')} onClick={open}>{openAction.label}</button>
+      <button type="button" className="work-button work-primary" disabled={busy || pendingOpen || !openAction.enabled || !openAction.mode} title={openReason || (openAction.mode === 'resume' ? 'Resume this saved session in Herdr' : 'Open this session in Herdr')} onClick={open}>{pendingOpen ? 'Opening…' : openAction.label}</button>
       {session.unread > 0 && latestDisplayedSeq > 0 && <button type="button" className="work-button" disabled={busy} onClick={() => void run(() => work.markSeen(card.id, latestDisplayedSeq), 'Shown replies marked read.')}>Mark read · {session.unread}</button>}
     </div>
     {session.needsYou && <p className="work-needs-you" role="status">This card needs your attention.</p>}

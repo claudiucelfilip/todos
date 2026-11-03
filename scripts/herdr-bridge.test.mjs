@@ -41,6 +41,7 @@ import {
 	normalizeHerdrEvent,
 	parseHerdrFrames,
 	runEventDriven,
+	runCommandLoop,
 } from '../shared/herdr-events.mjs';
 
 const fallbackTime = '2026-10-26T12:00:00.000Z';
@@ -1457,4 +1458,52 @@ test('deferred claims renew across more than the 60 second server lease', async 
 	assert.equal(delivered[0].reason, 'sent');
 	assert.equal(sends, 1);
 	assert.equal(work.conversation(cardId).commands.find((item) => item.requestId === 'lease-command').status, 'sent');
+});
+
+
+test('command delivery stays responsive while inventory is stalled and retries recover', async () => {
+ const controller = new AbortController();
+ let release, inventoryStarted = false, attempts = 0;
+ const stalled = new Promise(resolve => { release = resolve; });
+ const inventory = runEventDriven({ runCycle: async () => { inventoryStarted = true; await stalled; }, getPaneIds: async () => [], subscribe: () => ({ close() {} }), appendEvent: async () => {}, signal: controller.signal });
+ while (!inventoryStarted) await new Promise(resolve => setTimeout(resolve, 1));
+ const errors = [];
+ await runCommandLoop({ signal: controller.signal, retryMs: 1, onError: error => errors.push(error.message), pollCycle: async () => {
+  if (++attempts === 1) throw new Error('temporary disconnect');
+  assert.equal(inventoryStarted, true);
+  controller.abort();
+ } });
+ release();
+ await inventory;
+ assert.equal(attempts, 2);
+ assert.deepEqual(errors, ['temporary disconnect']);
+});
+
+test('inventory finishing after a command preserves the newer durable receipt', async t => {
+ const { directory, filename } = await withTempState(t);
+ const work = createWorkStore({ file: path.join(directory, 'work.json') });
+ const context = fixtureContext({ paneId: 'w1:p1', terminalId: 'term', agent: 'codex', sessionId: 'receipt-session' });
+ const request = inMemoryWorkRequest(work);
+ const dependencies = { request, getContext: async () => context, getProcessIdentity: async () => null, resolveResumeHook: async () => null, resolveTranscript: async () => null, base: new URL('http://127.0.0.1'), token: 'fixture', skipCommandPolling: true };
+ await runOnce(dependencies);
+ const initial = JSON.parse(await readFile(filename, 'utf8'));
+ initial.journal.receipt = { status: 'claimed', updatedAt: fallbackTime };
+ await writeFile(filename, JSON.stringify(initial));
+ let release, started;
+ const blocked = new Promise(resolve => { release = resolve; });
+ const atSync = new Promise(resolve => { started = resolve; });
+ const syncing = runOnce({ ...dependencies, request: async (route, options) => {
+  if (route.endsWith('/bridge/sync')) { started(); await blocked; }
+  return request(route, options);
+ } });
+ await atSync;
+ const current = JSON.parse(await readFile(filename, 'utf8'));
+ current.journal.receipt.status = 'sent';
+ current.journal.newReceipt = { status: 'sent' };
+ await writeFile(filename, JSON.stringify(current));
+ release();
+ await syncing;
+ const finished = JSON.parse(await readFile(filename, 'utf8'));
+ assert.equal(finished.journal.receipt.status, 'sent');
+ assert.equal(finished.journal.newReceipt.status, 'sent');
 });

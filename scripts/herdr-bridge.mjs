@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { lstat, mkdir, open, readFile, realpath, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { collectTranscriptEvents } from '../shared/herdr-transcripts.mjs';
-import { acknowledgeHerdrJournal, appendHerdrJournal, mergeHerdrJournals, runEventDriven } from '../shared/herdr-events.mjs';
+import { acknowledgeHerdrJournal, appendHerdrJournal, mergeHerdrJournals, runCommandLoop, runEventDriven } from '../shared/herdr-events.mjs';
 import { findUniqueResumeTranscript, inspectResumeTranscriptPath, resumeArguments, restoreLabel } from '../shared/herdr-restore.mjs';
 
 const execFile = promisify(execFileCallback);
@@ -148,7 +148,7 @@ async function persistStateChanges(state) {
 		current.machine = state.machine;
 		current.bootstrapComplete = state.bootstrapComplete;
 		current.transcripts = { ...current.transcripts, ...state.transcripts };
-		current.journal = { ...current.journal, ...state.journal };
+		// Command receipts are already durable; inventory must not overwrite newer receipts.
 		current.herdrEvents = mergeHerdrJournals(current.herdrEvents, state.herdrEvents);
 		current.verifiedPaneIdentities = Object.fromEntries(Object.entries({ ...current.verifiedPaneIdentities, ...state.verifiedPaneIdentities }).slice(-1000));
 		current.notificationEventIds = [...new Set([...(current.notificationEventIds || []), ...(state.notificationEventIds || [])])].slice(-3000);
@@ -738,7 +738,7 @@ function baseUrl() {
 	return url;
 }
 
-async function apiRequest(route, { method = 'GET', body, token, base } = {}) {
+async function apiRequest(route, { method = 'GET', body, token, base, timeoutMs = 15_000 } = {}) {
 	const url = new URL(route, base);
 	const response = await fetch(url, {
 		method,
@@ -747,7 +747,7 @@ async function apiRequest(route, { method = 'GET', body, token, base } = {}) {
 			...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
 		},
 		...(body === undefined ? {} : { body: JSON.stringify(body) }),
-		signal: AbortSignal.timeout(15_000),
+		signal: AbortSignal.timeout(timeoutMs),
 	});
 	const text = await response.text();
 	if (Buffer.byteLength(text, 'utf8') > MAX_API_RESPONSE_BYTES) throw new Error(`Work API response too large (${response.status})`);
@@ -1258,10 +1258,11 @@ async function processDeferredCommands({ state, base, token, request, resolveSes
 	return results;
 }
 
-export async function pollCommands({ state, context, base, token, request = apiRequest, resolveSession = currentSessionFor, refreshContext, herdrCommand = herdr } = {}) {
+export async function pollCommands({ state, context, base, token, request = apiRequest, resolveSession = currentSessionFor, refreshContext, herdrCommand = herdr, waitMs = 0 } = {}) {
 	refreshContext ||= () => getHerdrContext(state.machine);
 	const results = await processDeferredCommands({ state, base, token, request, resolveSession, refreshContext, herdrCommand });
-	const response = await request(`/kanban/work/bridge/commands?bridgeId=${encodeURIComponent(state.bridgeId)}`, { base, token });
+	const wait = Object.values(state.journal).some(entry => entry.status === 'deferred') ? Math.min(waitMs, 3000) : waitMs;
+	const response = await request(`/kanban/work/bridge/commands?bridgeId=${encodeURIComponent(state.bridgeId)}${wait ? `&wait=${wait}` : ''}`, { base, token, timeoutMs: Math.max(15_000, wait + 5000) });
 	for (const command of Array.isArray(response.commands) ? response.commands : []) {
 		results.push(await handleCommand(command, { state, context, base, token, request, resolveSession, refreshContext, herdrCommand }));
 	}
@@ -1400,14 +1401,13 @@ export async function runOnce({
 	return { bridgeId: state.bridgeId, sessions: inventory.length, hasMore };
 }
 
-export async function pollBridgeCommandsOnce({ request = apiRequest, getContext = getHerdrContext, herdrCommand = herdr } = {}) {
+export async function pollBridgeCommandsOnce({ request = apiRequest, getContext = getHerdrContext, herdrCommand = herdr, waitMs = 0 } = {}) {
 	const state = await readState();
 	const token = await requireToken();
 	const base = baseUrl();
 	const context = { serverSession: state.serverSession, snapshot: { panes: [] } };
 	await reconcileInterruptedCommands({ state, base, token, request });
-	await pollCommands({ state, context, base, token, request, refreshContext: () => getContext(state.machine), herdrCommand });
-	await persistStateChanges(state);
+	return pollCommands({ state, context, base, token, request, refreshContext: () => getContext(state.machine), herdrCommand, waitMs });
 }
 
 export async function linkOfflineHistory(sourceId, sessionId, { request = apiRequest, base, token } = {}) {
@@ -1455,13 +1455,15 @@ async function run() {
 		process.stdout.write(`${JSON.stringify(await runOnce())}\n`);
 		return;
 	}
-	await runEventDriven({
+	await Promise.all([runCommandLoop({
+		pollCycle: () => pollBridgeCommandsOnce({ waitMs: 25_000 }),
+		onError: error => process.stderr.write(`${nowIso()} command connection failed: ${error.message}\n`),
+	}), runEventDriven({
 		runCycle: async () => {
 			const result = await runOnce({ skipCommandPolling: true });
 			process.stdout.write(`${JSON.stringify({ at: nowIso(), ...result })}\n`);
 			return result;
 		},
-		pollCycle: () => pollBridgeCommandsOnce(),
 		getPaneIds: async () => {
 			const context = await getHerdrContext();
 			await withStateLock(async (state) => { state.serverSession = context.serverSession; });
@@ -1474,7 +1476,7 @@ async function run() {
 		socketPath: process.env.HERDR_SOCKET_PATH,
 		reconcileMs: LOOP_INTERVAL_MS * 10,
 		onError: (error) => process.stderr.write(`${nowIso()} bridge cycle failed: ${error.message}\n`),
-	});
+	})]);
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
