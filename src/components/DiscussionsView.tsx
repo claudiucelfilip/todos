@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { currentAccount, currentRoom } from '../lib/account';
 import { useStore } from '../hooks/useStore';
 import { useWork } from '../lib/work';
@@ -36,6 +36,7 @@ export default function DiscussionsView({ active, query, onQueryChange, labelFil
   const initialSelection = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const expandRefs = useRef(new Map<string, HTMLButtonElement>());
+  const pendingReveal = useRef<string | null>(null);
   const activeRef = useRef(active);
   activeRef.current = active;
 
@@ -70,6 +71,19 @@ export default function DiscussionsView({ active, query, onQueryChange, labelFil
     setExpanded([...sessions].sort(compareDiscussions).find(session => session.unread > 0)?.cardId || null);
   }, [sessions]);
   useEffect(() => { setQueue(null); }, [work.filter, query, labelFilter]);
+  useLayoutEffect(() => {
+    if (!active || !expanded || pendingReveal.current !== expanded) return;
+    pendingReveal.current = null;
+    const button = expandRefs.current.get(expanded);
+    const row = button?.closest<HTMLElement>('.discussion-row');
+    const scroller = scrollRef.current;
+    if (!row || !scroller) return;
+    scroller.scrollTo({
+      top: scroller.scrollTop + row.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+    });
+    button?.focus({ preventScroll: true });
+  }, [active, expanded]);
 
   const workspaces = new Map<string, { name: string; sessions: DiscussionSession[]; tabs: Map<string, { name: string; count: number }> }>();
   for (const session of sessions) {
@@ -123,7 +137,7 @@ export default function DiscussionsView({ active, query, onQueryChange, labelFil
   const nextUnread = (id: string) => {
     const index = visible.findIndex(session => session.cardId === id);
     const next = [...visible.slice(index + 1), ...visible.slice(0, index)].find(session => session.unread > 0);
-    if (next) { setExpanded(next.cardId); setNotice(''); reveal(next.cardId, true); }
+    if (next) { pendingReveal.current = next.cardId; setExpanded(next.cardId); setNotice(''); }
   };
   const sourceButton = (name: string, id: string, count: number, className = '') => <button key={id} type="button" className={`discussion-source ${className}`} aria-pressed={source === id} onClick={() => chooseSource(id)}><span>{name}</span><span className="discussion-count">{count}</span></button>;
 
