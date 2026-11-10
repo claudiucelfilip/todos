@@ -729,7 +729,7 @@ async function workRoute(req, url, json) {
   }
   try {
     if (req.method === 'GET') {
-      if (p === '/kanban/work') return json(workStore.overview());
+      if (p === '/kanban/work') return json({ ...workStore.overview(), lookRows: openLoops().counts.look });
       if (p === '/kanban/work/loops') return json(publicLoops(openLoops({ includeHidden: url.searchParams.get('hidden') === '1' })));
       if (p === '/kanban/work/conversation') return json(workStore.conversation(url.searchParams.get('id')));
       if (p === '/kanban/work/activity') return json(workStore.activity({

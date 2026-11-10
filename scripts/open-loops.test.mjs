@@ -213,6 +213,7 @@ test('rows can be renamed and sessions moved through the Work API', async (t) =>
 	assert.equal((await call('/kanban/work/assign', { cardIds: [single.sessions[0].cardId], key: footer.id })).status, 200);
 	list = (await call('/kanban/work/loops')).data;
 	assert.deepEqual(list.rows.map((row) => [row.name, row.sessions.length]), [['Global footer cleanup', 3]]);
+	assert.equal((await call('/kanban/work')).data.lookRows, 0, 'the overview carries the number of rows waiting for a look');
 	assert.equal((await call('/kanban/work/assign', { cardIds: [single.sessions[0].cardId], key: 'own' })).status, 200);
 	assert.equal((await call('/kanban/work/loops')).data.rows.length, 2);
 	assert.equal((await call('/kanban/work/project', { key: 'nonsense', name: 'x' })).status, 404);

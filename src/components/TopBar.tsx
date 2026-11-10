@@ -248,7 +248,8 @@ export default function TopBar({
 
   const views: readonly ('board' | 'notes' | 'discussions' | 'loops')[] = currentRoom()?.work ? ['board', 'notes', 'discussions', 'loops'] : ['board', 'notes'];
   const viewName = { board: 'Board', notes: 'Notes', discussions: 'Discussions', loops: phone ? 'Loops' : 'Open loops' };
-  const lookCount = work.roomWork ? visibleWorkSessions(work.sessions, store.cards).filter((session) => session.needsLook || session.needsYou).length : 0;
+  // Rows, as the server groups them; older servers only allow a per-session count.
+  const lookCount = !work.roomWork ? 0 : work.lookRows ?? visibleWorkSessions(work.sessions, store.cards).filter((session) => session.needsLook || session.needsYou).length;
   const viewSwitch = onViewChange && (
     <div className="view-switch seg" role="radiogroup" aria-label="View" style={{ ['--n' as string]: views.length, ['--i' as string]: Math.max(0, views.indexOf(view ?? 'board')) }}>
       {views.map((v) => (

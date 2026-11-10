@@ -60,7 +60,7 @@ export interface WorkCommand {
   createdAt: string;
 }
 export interface WorkConversation { session: WorkSession; events: WorkEvent[]; commands: WorkCommand[] }
-interface WorkResponse { enabled: boolean; bridgeOnline: boolean; connections: { bridgeId: string; machine: string; lastSeenAt: string }[]; sessions: WorkSession[] }
+interface WorkResponse { enabled: boolean; /** Open-loops rows waiting for a look. */ lookRows?: number; bridgeOnline: boolean; connections: { bridgeId: string; machine: string; lastSeenAt: string }[]; sessions: WorkSession[] }
 interface WorkContextValue extends WorkResponse {
   roomWork: boolean;
   filter: WorkFilter;
