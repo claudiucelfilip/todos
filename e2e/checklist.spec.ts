@@ -1,5 +1,5 @@
 // Journey 7 (§13): ticked items stay where they are; ··· has Uncheck all.
-import { desktopOnly, expect, K, openFromNotes, panel, itemBox, test, toast } from './journeys';
+import { desktopOnly, expect, K, openFromNotes, panel, itemBox, setTheme, test, toast } from './journeys';
 
 test('7. ticked items stay in place; Uncheck all clears the ticks', async ({ app, api }) => {
   await openFromNotes(app, 'n0'); // Saturday shop: Lemons, Parmesan, Oat milk, Dish soap
@@ -148,3 +148,40 @@ test('Enter inside an item splits it and opens the second half with the caret at
   await expect(half).toHaveValue('soap');
   expect(await half.evaluate((t: HTMLTextAreaElement) => [t.selectionStart, t.selectionEnd])).toEqual([0, 0]);
 });
+
+test('the [[ list hint fits its row', async ({ app }) => {
+  await openFromNotes(app, 'n0');
+  const add = panel(app).getByTestId('detail-add-items');
+  await add.click();
+  await add.pressSequentially('[[');
+  const hint = app.locator('.link-pop-hint');
+  await expect(hint).toBeVisible();
+  expect(await hint.evaluate((n) => n.scrollWidth <= n.clientWidth && n.scrollHeight <= n.clientHeight)).toBe(true);
+  if (process.env.SHOT_DIR) await app.locator('.link-pop').screenshot({ path: `${process.env.SHOT_DIR}/hint-${test.info().project.name}.png` });
+});
+
+for (const theme of ['light', 'dark', 'sky'] as const) {
+  test(`selected text stays readable on its highlight (${theme})`, async ({ app }) => {
+    await setTheme(app, theme);
+    await openFromNotes(app, 'n0');
+    const contrast = (sel: string) => app.locator(sel).first().evaluate((n) => {
+      const s = getComputedStyle(n, '::selection');
+      const probe = document.createElement('canvas').getContext('2d')!;
+      const rgb = (c: string) => {
+        probe.fillStyle = '#000';
+        probe.fillStyle = c;
+        probe.fillRect(0, 0, 1, 1);
+        return [...probe.getImageData(0, 0, 1, 1).data].slice(0, 3);
+      };
+      const lum = (c: number[]) => {
+        const [r, g, b] = c.map((v) => ((v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      const [hi, lo] = [lum(rgb(s.color)), lum(rgb(s.backgroundColor))].sort((a, b) => b - a);
+      return (hi + 0.05) / (lo + 0.05);
+    });
+    // The phone keeps its search field closed.
+    for (const sel of ['.topbar-search input', '[data-testid="detail-title"]', '[data-testid="detail-add-items"]', '.dt-row-text'])
+      if (await app.locator(sel).count()) expect(await contrast(sel), sel).toBeGreaterThan(4.5);
+  });
+}

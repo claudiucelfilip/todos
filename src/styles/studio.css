@@ -200,7 +200,11 @@ html, body, :root .app { background: var(--variant-canvas) !important; }
 :root :is(input,textarea,select) { caret-color: var(--studio-blue); }
 :root .app :is(input,textarea,select):not([type=checkbox],[type=radio],[type=range],[type=color]) { border-radius: 0; }
 :root .app :is(button,input,textarea,select,a):focus-visible { outline: 2px solid var(--studio-blue); outline-offset: 3px; }
-::selection { background: var(--studio-accent); color: var(--ink); }
+/* Selected text contrasts with the accent it sits on, whatever the surface's own ink is. */
+::selection { background: var(--studio-accent); color: var(--selection-ink, var(--ink)); }
+/* The editor is the accent colour itself, so its selection inverts instead. */
+:root .app :is(.dt-panel,.dt-sheet,.composer-layer) ::selection { background: rgb(var(--editor-neutral) / 88%); color: var(--editor-material); }
+:root .app :is(.dt-panel,.dt-sheet,.composer-layer) :is(.link-pop,.link-prompt) ::selection { background: var(--studio-accent); color: var(--selection-ink, var(--ink)); }
 @media (max-width: 899px) {
   :root .app.phone .topbar { height:auto; padding: calc(8px + var(--safe-top)) 12px 8px; gap: 4px; }
   :root[data-ios-standalone] .app.phone .topbar { padding-top:calc(14px + var(--safe-top)); }
@@ -617,6 +621,7 @@ html, body, :root .app { background: var(--variant-canvas) !important; }
 :root :is(.settings.dialog,.dialog,.label-pop.label-picker,.label-pop,.dt-menu,.rooms,.rooms-menu,.phone-more-menu,.link-pop,.search-pop,.remind-pop,.login-card,.link-prompt,.shortcut-sheet,.detail-dock,.install-card,.toast,.banner,.phone-search-results,.assistant-panel)::after { z-index:-1; background:var(--glass-tint); mix-blend-mode:color; opacity:.28; }
 /* The link list sits on the saturated editor, so it needs a denser fill for its text to read. */
 :root .app .link-pop { --glass-fill:80%; }
+:root .app .link-pop .link-pop-hint { height:auto; min-height:28px; padding-top:5px; padding-bottom:5px; white-space:normal; }
 :root :is(.login-card,.shortcut-sheet,.banner) { position:relative; }
 :root .app.desktop .pane { padding-bottom:0; }
 :root .app.desktop .notes-scroll { padding-bottom:112px; scroll-padding-bottom:112px; }

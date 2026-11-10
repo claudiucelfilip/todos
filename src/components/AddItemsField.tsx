@@ -221,7 +221,7 @@ export default function AddItemsField({ cardId, phone, autoFocus }: Props) {
       {links.prompt}
       {linkPresence.mounted && (
         <div className="link-pop" role="listbox" aria-label="Link a to do" data-closing={linkPresence.closing || undefined} aria-hidden={linkPresence.closing || undefined}>
-          <div className="link-pop-hint mono">Link a to do · ↑↓ · ↵ to link · esc to keep typing</div>
+          <div className="link-pop-hint mono">{phone ? 'Tap a to do to link it' : '↑↓ choose · ↵ link · esc keep typing'}</div>
           {(linking ? matches : lastLink.current.matches).map((c, i) => (
             <div
               key={c.id}

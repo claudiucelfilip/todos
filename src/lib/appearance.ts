@@ -53,6 +53,7 @@ export function applyStudioAppearance(settings: Pick<BoardSettings, 'studioTheme
   const tokens = {
     '--studio-accent': theme.accent, '--studio-blue': theme.header,
     '--editor-material': theme.editor,
+    '--selection-ink': `rgb(${surfaceInk(theme.accent)})`,
     '--completion-accent': completion.board,
     '--editor-completion-accent': completion.editor,
     '--variant-canvas': theme.canvas, '--preview-card': theme.card,
