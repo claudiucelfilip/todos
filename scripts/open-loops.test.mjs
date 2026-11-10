@@ -167,7 +167,11 @@ test('sessions group into project rows, with the room\'s own cards alongside', a
 	const footer = list.rows[0];
 	assert.deepEqual(footer.sessions.map((session) => session.cardId), ['footer-2', 'footer-1', 'stray'], 'a moved session joins the row');
 	assert.equal(footer.lookKind, 'question');
-	assert.equal(footer.what, 'Request footer-2');
+	assert.equal(footer.what, 'Card footer-2', 'until a summary exists, the session title says what this is');
+	const working = list.rows[1];
+	assert.deepEqual([working.next, working.nextLabel], ['Request eight-1', 'Working on']);
+	const untitled = buildOpenLoops({ ...input, cards: { ...cards, 'eight-2': { ...cards['eight-2'], title: 'Claude Code' } } }).rows.find((row) => row.sessions[0]?.cardId === 'eight-2');
+	assert.equal(untitled.what, 'Request eight-2', 'a generic title falls back to the request');
 	assert.equal(footer.next, 'Tail footer-2?', 'a question row shows how the reply ends');
 	const item = list.rows[2];
 	assert.deepEqual([item.kind, item.what, item.next, item.cardId], ['item', 'Nuremberg channel.', 'Upload them', 'photos']);
@@ -184,7 +188,7 @@ test('sessions group into project rows, with the room\'s own cards alongside', a
 	assert.deepEqual([buildOpenLoops(moved).rows[0].what, buildOpenLoops(moved).rows[0].next], ['Removing the old footer code.', 'Tail footer-2?']);
 
 	const markdown = loopsMarkdown(list, { at: at(10) });
-	assert.match(markdown, /## Needs my look\n\n- \*\*Global footer cleanup\*\*: Request footer-2\n {2}- Next: Tail footer-2\?/);
+	assert.match(markdown, /## Needs my look\n\n- \*\*Global footer cleanup\*\*: Card footer-2\n {2}- Next: Tail footer-2\?/);
 	assert.match(markdown, /## Waiting on me\n\n- \*\*Post the meetup photos\*\*/);
 });
 
@@ -211,7 +215,77 @@ test('rows can be renamed and sessions moved through the Work API', async (t) =>
 	assert.deepEqual(list.rows.map((row) => [row.name, row.sessions.length]), [['Global footer cleanup', 3]]);
 	assert.equal((await call('/kanban/work/assign', { cardIds: [single.sessions[0].cardId], key: 'own' })).status, 200);
 	assert.equal((await call('/kanban/work/loops')).data.rows.length, 2);
-	assert.equal((await call('/kanban/work/project', { key: 'nonsense', name: 'x' })).status, 400);
+	assert.equal((await call('/kanban/work/project', { key: 'nonsense', name: 'x' })).status, 404);
+	assert.equal((await call('/kanban/work/project', { key: 'tab:wpcom-git:no such tab', name: 'x' })).status, 404, 'an unknown row stores nothing');
+	assert.equal((await call('/kanban/work/assign', { cardIds: [single.sessions[0].cardId], key: 'card:not-a-row' })).status, 404);
+	const workFile = fs.readdirSync(path.join(dir, 'rooms')).map((name) => path.join(dir, 'rooms', name, 'work.json')).find((file) => fs.existsSync(file));
+	assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(workFile, 'utf8')).projects), [footer.id]);
 	assert.equal((await call('/kanban/work/loops?hidden=1')).data.rows.filter((row) => row.hidden).length, 1);
 	assert.equal((await call('/kanban/work/loops', undefined, 'wrong-token')).status, 403);
+});
+
+test('the two lines per row are written by the local model when a turn ends', async (t) => {
+	const { loopSummaryPrompt, parseLoopSummary } = await import('../shared/open-loops.mjs');
+	assert.deepEqual(parseLoopSummary('<think>hm</think>\nWHAT: **Removing** the old footer code.\nNEXT: Say which [PR](https://example.test) to mark ready.'), { what: 'Removing the old footer code.', next: 'Say which PR to mark ready.' });
+	assert.equal(parseLoopSummary('I cannot tell.'), null);
+	assert.equal(loopSummaryPrompt({ name: 'Empty', sessions: [{ title: 'x', agent: 'claude', state: 'idle', events: [] }] }), '');
+	const long = loopSummaryPrompt({ name: 'Footer', sessions: [{ title: 'Footer PRs', agent: 'claude', state: 'idle', events: [
+		event('u1', 'user', 'Clean up the footer.'), event('s', 'user', 'This session is being continued from a previous conversation.'),
+		event('r1', 'reply', `${'Long report. '.repeat(400)}Which one should I mark ready?`),
+	] }] });
+	assert.ok(long.length < 6000 && long.includes('First request: Clean up the footer.') && long.endsWith('Which one should I mark ready?'), 'the prompt keeps the first request and how the last reply ends');
+	assert.ok(!long.includes('being continued'));
+
+	const asked = [];
+	let answer = 'WHAT: Removing the old footer code.\nNEXT: Say which PR to mark ready.';
+	const http = await import('node:http');
+	const model = http.createServer((req, res) => {
+		let body = ''; req.on('data', (chunk) => body += chunk); req.on('end', () => {
+			asked.push(JSON.parse(body));
+			res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ choices: [{ message: { content: answer } }] }));
+		});
+	});
+	await new Promise((resolve) => model.listen(0, '127.0.0.1', resolve));
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'todos-open-loops-lines-'));
+	const server = await startServer('server.js', { env: { DATA_DIR: dir, TODOS_USER: 'owner', TODOS_PASS: 'fixture-password', API_TOKEN: 'fixture-api', WORK_ENABLED: '1', TODOS_AI_URL: `http://127.0.0.1:${model.address().port}` } });
+	t.after(async () => { await stopServer(server.child); await new Promise((resolve) => model.close(resolve)); fs.rmSync(dir, { recursive: true, force: true }); });
+	const bridge = fs.readFileSync(path.join(dir, 'work-bridge-token'), 'utf8').trim();
+	const call = async (route, body, token = 'fixture-api') => {
+		const res = await fetch(server.base + route, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+		return { status: res.status, data: await res.json() };
+	};
+	const row = async () => (await call('/kanban/work/loops')).data.rows[0];
+	const until = async (check, label) => {
+		for (let attempt = 0; attempt < 60; attempt++) { if (await check()) return; await new Promise((resolve) => setTimeout(resolve, 100)); }
+		assert.fail(label);
+	};
+	const u1 = event('u1', 'user', 'Clean up the footer.', '2026-11-10T10:00:00.000Z');
+	const r1 = event('r1', 'reply', 'Both PRs pass CI. Which one should I mark ready?', '2026-11-10T10:05:00.000Z');
+	await call('/kanban/work/bridge/sync', payload([session('a', 'idle', [u1, r1])]), bridge);
+	await until(async () => (await row()).summarySource === 'ai', 'the row gets generated lines');
+	let current = await row();
+	assert.deepEqual([current.what, current.next, current.nextLabel], ['Removing the old footer code.', 'Say which PR to mark ready.', 'Next']);
+	assert.equal(current.evidence, undefined, 'bookkeeping stays out of the response');
+	assert.equal(asked.length, 1);
+	assert.match(asked[0].messages[0].content, /untrusted quoted data/);
+	assert.match(asked[0].messages[1].content, /Project: global footer[\s\S]*First request: Clean up the footer\.[\s\S]*Which one should I mark ready\?/);
+	await call('/kanban/work/bridge/sync', payload([session('a', 'idle', [u1, r1])]), bridge);
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	assert.equal(asked.length, 1, 'an unchanged transcript is not summarised again');
+
+	const u2 = event('u2', 'user', 'Mark the first one ready.', '2026-11-10T10:10:00.000Z');
+	await call('/kanban/work/bridge/sync', payload([session('a', 'working', [u1, r1, u2])]), bridge);
+	current = await row();
+	assert.deepEqual([current.state, current.what, current.next, current.nextLabel], ['working', 'Removing the old footer code.', 'Mark the first one ready.', 'Working on']);
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	assert.equal(asked.length, 1, 'nothing is summarised while the agent works');
+
+	answer = 'WHAT: Removing the old footer code.\nNEXT: Review the first PR, now marked ready.';
+	const r2 = event('r2', 'reply', 'Done. The first PR is ready for review.', new Date().toISOString());
+	await call('/kanban/work/bridge/sync', payload([session('a', 'idle', [u1, r1, u2, r2])]), bridge);
+	current = await row();
+	assert.equal(current.state, 'look');
+	await until(async () => (await row()).next === 'Review the first PR, now marked ready.', 'the lines refresh when the turn ends');
+	assert.equal((await row()).nextLabel, 'Waiting on me');
+	assert.equal(asked.length, 2);
 });

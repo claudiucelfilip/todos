@@ -25,6 +25,7 @@ export interface LoopRow {
   lookKind?: LookKind;
   what: string;
   next: string;
+  nextLabel?: 'Waiting on me' | 'Next' | 'Working on';
   summarySource: 'ai' | 'ai-stale' | 'latest' | 'card';
   lastActivityAt: string;
   turnEndedAt?: string;

@@ -315,7 +315,7 @@ function normalizeBridgeId(value) { return string(value, 'bridgeId', 200); }
 const MAX_PROJECTS = 2_000;
 function projectKey(value) {
 	const key = string(value, 'key', 600);
-	if (!/^(?:tab|card|p):/.test(key)) fail(400, 'invalid_input', 'key must name a project row');
+	if (!/^(?:tab|card):/.test(key)) fail(400, 'invalid_input', 'key must name a project row');
 	return key;
 }
 
@@ -673,6 +673,13 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 
 	function activityEntry({ id, at, type, card, ...fields }, dedupeKey) {
 		return makeActivityEntry(data, { id, at, type, ...activityContext(card), ...fields }, dedupeKey);
+	}
+
+	// The cap is checked before anything is stored, so a refused request leaves no entry behind.
+	function projectEntry(id) {
+		if (own(data.projects, id)) return data.projects[id];
+		if (Object.keys(data.projects).length >= MAX_PROJECTS) fail(503, 'capacity', 'Too many Work projects are stored');
+		return {};
 	}
 
 	function getCard(id) {
@@ -1141,10 +1148,9 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 		setProject({ key, name }) {
 			const id = projectKey(key);
 			const clean = name == null ? '' : string(name, 'name', 80, { empty: true });
-			const project = own(data.projects, id) ? data.projects[id] : {};
+			const project = projectEntry(id);
 			if (clean) project.name = clean; else delete project.name;
 			safeSet(data.projects, id, project);
-			if (Object.keys(data.projects).length > MAX_PROJECTS) fail(503, 'capacity', 'Too many Work projects are stored');
 			persist();
 			return { key: id, name: project.name ?? null };
 		},
@@ -1160,7 +1166,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 
 		setProjectSummary({ key, what, next, summaryFor }) {
 			const id = projectKey(key);
-			const project = own(data.projects, id) ? data.projects[id] : {};
+			const project = projectEntry(id);
 			Object.assign(project, { what: string(what, 'what', 240), next: string(next, 'next', 240), summaryFor: string(summaryFor, 'summaryFor', 20_000), summaryAt: clock() });
 			safeSet(data.projects, id, project);
 			persist();

@@ -83,7 +83,7 @@ export default function OpenLoopsView({ active, query, onOpenCard }: Props) {
                     onBlur={() => rename(row)} onKeyDown={(event) => { if (event.key === 'Enter') rename(row); if (event.key === 'Escape') { event.stopPropagation(); setRenaming(null); } }} />
                 : <h3 className="loop-name">{row.name}</h3>}
               {row.what && <p className="loop-what">{row.what}</p>}
-              {row.next && <p className="loop-next"><span className="loop-next-label">{row.state === 'look' || row.state === 'waiting' ? 'Waiting on me' : 'Next'}</span>{row.next}</p>}
+              {row.next && <p className="loop-next"><span className="loop-next-label">{row.nextLabel || 'Next'}</span>{row.next}</p>}
               <div className="loop-actions">
                 {row.state === 'look' && !row.hidden && <button type="button" className="loop-seen" disabled={busy !== null} onClick={() => void markSeen(row)}>{busy === row.id ? 'Marking seen…' : 'Mark seen'}</button>}
                 {row.kind === 'item' && row.cardId && <button type="button" onClick={() => onOpenCard(row.cardId!)}>Open</button>}

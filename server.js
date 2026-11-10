@@ -74,6 +74,7 @@ const splitDictation = createDictationSplitter();
 const askModel = createCompleter();
 const askNote = createCompleter({ timeout: 20000 }); // v5: note titles and label suggestions (20 s)
 const askWorkCatchup = createCompleter({ timeout: 30000 });
+const askLoopSummary = createCompleter({ timeout: 45000 });
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -84,7 +85,7 @@ import { accountStore } from './shared/accounts.mjs';
 import { createWorkStore, WorkError } from './shared/work-store.mjs';
 import { catchupPrompt, cleanCatchupSummary, deterministicCatchup } from './shared/work-activity.mjs';
 import { WORK_STAGES, workLabels, projectWorkCard } from './shared/work-board.mjs';
-import { buildOpenLoops, loopsMarkdown } from './shared/open-loops.mjs';
+import { buildOpenLoops, publicLoops, loopsMarkdown, loopSummaryPrompt, parseLoopSummary, LOOP_SUMMARY_SYSTEM } from './shared/open-loops.mjs';
 import { planWorkPending } from './shared/work-pending.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -640,6 +641,40 @@ function openLoops({ includeHidden = false } = {}) {
   return { ...list, bridgeOnline: overview.bridgeOnline, generatedAt: new Date().toISOString() };
 }
 
+// The two lines per row come from the local model, one row at a time, whenever a row's sessions have
+// stopped and its transcript moved on. A failed attempt is not repeated for the same transcript state.
+const LOOP_SUMMARY_RETRY_MS = 10 * 60_000;
+const loopSummaryTried = new Map(); // row id -> { evidence, at }
+let loopSummaryBusy = false;
+function nextLoopSummary() {
+  for (const row of openLoops().rows) {
+    if (row.kind !== 'project' || row.state === 'working' || row.summarySource === 'ai' || !row.evidence) continue;
+    const tried = loopSummaryTried.get(row.id);
+    if (tried && tried.evidence === row.evidence && Date.now() - tried.at < LOOP_SUMMARY_RETRY_MS) continue;
+    const sessions = row.sessions.filter(session => !session.hidden).sort((a, b) => Number(b.needsLook) - Number(a.needsLook)).slice(0, 4)
+      .map(session => ({ title: session.title, agent: session.agent, state: session.state, events: workStore.conversation(session.cardId).events }));
+    const prompt = loopSummaryPrompt({ name: row.name, sessions });
+    loopSummaryTried.set(row.id, { evidence: row.evidence, at: Date.now() });
+    if (prompt) return { key: row.id, evidence: row.evidence, prompt };
+  }
+  return null;
+}
+async function refreshLoopSummaries() {
+  if (!WORK_ROOM || loopSummaryBusy || process.env.WORK_LOOP_SUMMARIES === '0') return;
+  loopSummaryBusy = true;
+  try {
+    for (let count = 0; count < 100; count++) {
+      const job = await serialize(() => nextLoopSummary());
+      if (!job) break;
+      let lines = null;
+      try { lines = parseLoopSummary(await askLoopSummary(LOOP_SUMMARY_SYSTEM, job.prompt)); } catch { /* The row keeps its fallback lines. */ }
+      if (lines) await serialize(() => workStore.setProjectSummary({ key: job.key, ...lines, summaryFor: job.evidence }));
+    }
+  } catch (error) {
+    console.error(`Work loop summary failed: ${error.message}`);
+  } finally { loopSummaryBusy = false; }
+}
+
 async function workRoute(req, url, json) {
   if (!workStore) return json({ error: 'Work tracking is not enabled.' }, 404);
   const p = url.pathname, bridgeRoute = p.startsWith('/kanban/work/bridge/');
@@ -659,7 +694,7 @@ async function workRoute(req, url, json) {
   try {
     if (req.method === 'GET') {
       if (p === '/kanban/work') return json(workStore.overview());
-      if (p === '/kanban/work/loops') return json(openLoops({ includeHidden: url.searchParams.get('hidden') === '1' }));
+      if (p === '/kanban/work/loops') return json(publicLoops(openLoops({ includeHidden: url.searchParams.get('hidden') === '1' })));
       if (p === '/kanban/work/conversation') return json(workStore.conversation(url.searchParams.get('id')));
       if (p === '/kanban/work/activity') return json(workStore.activity({
         since: activityCursorParam(url, 'since', true),
@@ -692,6 +727,7 @@ async function workRoute(req, url, json) {
         const result = workStore.sync(body);
         projectWorkSessions(result.sessions);
         void checkWorkPending();
+        void refreshLoopSummaries();
         return json({ ok: true, ...result });
       }
       if (p === '/kanban/work/bridge/events') return json({ ok: true, ...workStore.recordBridgeEvents(body) });
@@ -702,6 +738,9 @@ async function workRoute(req, url, json) {
       };
       const method = methods[p];
       if (!method) return json({ error: 'not_found' }, 404);
+      // Rows can only be renamed or joined when they exist; nothing is stored for an unknown key.
+      if ((method === 'setProject' || method === 'assign' && body?.key !== 'own')
+        && !openLoops({ includeHidden: true }).rows.some(row => row.kind === 'project' && row.id === body?.key)) return json({ error: 'Unknown project row', code: 'not_found' }, 404);
       const result = workStore[method](body);
       if (['open', 'ask', 'check'].includes(method)) for (const wake of workCommandWaiters) wake();
       return json(result);
@@ -2666,6 +2705,7 @@ if (WORK_ROOM) projectWorkSessions(workStore.overview().sessions);
 if (WORK_ROOM) {
   const tidy = () => void serialize(() => archiveQuietWorkSessions()).catch((error) => console.error(`Work archive check failed: ${error.message}`));
   tidy();
+  void refreshLoopSummaries();
   setInterval(tidy, Number(process.env.WORK_ARCHIVE_TICK_MS) || 3_600_000).unref();
 }
 
