@@ -514,7 +514,24 @@ account and Work room. Visible Discussions refreshes every five seconds and when
 the window regains focus; saved conversations remain available when the bridge is offline.
 Discussion label filters are separate from the Board's column selection.
 
-**Needs attention** and **Unread** filter all three views without changing stages. **Check
+**Open loops** (⌘/Ctrl+4) is the default Work view: one row per project instead of one
+per session. A named Herdr tab is one project, matched by workspace and tab name; sessions
+in numbered or unnamed tabs get a row each. Rename a row or move a session to another
+row from its session list; both choices are saved on the server. Each row shows what the
+project is and the next step. When a session stops working, the server asks the local model
+for those two lines, once per transcript state; until they arrive, or when the model is
+unavailable, the row shows the session title and the latest reply. Set
+`WORK_LOOP_SUMMARIES=0` to turn the model off.
+
+A session that ends a turn is marked **needs my look** and stays that way until **Mark
+seen**, which also marks its replies read. Sessions with no captured conversation are
+hidden, and a card still in **Following** is archived after `WORK_ARCHIVE_DAYS` (7) quiet
+days with nothing waiting; new activity brings it back, and a card restored by hand is
+left alone for another period. Things that are not a tab are ordinary Work cards: add
+one from the field above the list. `GET /kanban/external/open-loops` gives other
+assistants the same list, read-only, as JSON or markdown (see [the agents guide](../shared/AGENTS.md)).
+
+**Needs attention** and **Unread** filter all four views without changing stages. **Check
 updates** queues a catch-up request only for sessions you select. The bridge may take
 a moment to deliver it; a delivered request does not prove that the agent checked
 project sources. Confirm the agent's reply in the conversation. **Open in Herdr**

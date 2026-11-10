@@ -15,6 +15,11 @@
 .loops-notice { margin:12px 0 0; border-left:2px solid var(--studio-accent); padding:6px 10px; font-size:12px; color:var(--muted); }
 .loops-notice.is-error { color:var(--ink); font-weight:600; }
 .loops-notice button { margin-left:12px; background:transparent; border:1px solid var(--line); padding:4px 8px; }
+.loops-add { display:flex; gap:8px; margin-top:14px; }
+.loops-add input { flex:1; min-width:0; height:36px; padding:4px 10px; background:var(--field); box-shadow:var(--field-depth); border:0; border-bottom:1px solid var(--line); font-size:14px; }
+.loops-add input:focus { border-bottom-color:var(--input-focus-accent,var(--studio-accent)); }
+.loops-add input::placeholder { color:var(--muted); opacity:1; }
+.loops-add button { height:36px; padding:0 14px; background:transparent; border:1px solid var(--line); font:500 13px/18px var(--font-ui); }
 .loops-scroll { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; padding:16px 8px 24px 0; }
 .loops-list { display:flex; flex-direction:column; gap:10px; }
 
@@ -70,7 +75,8 @@
   .loop-actions button { min-height:40px; }
   .loop-sessions li { grid-template-columns:minmax(0,1fr); }
   .loop-move { grid-column:1; grid-row:auto; height:40px; margin-top:4px; max-width:100%; }
-  .loop-rename, .loop-move { font-size:16px; }
+  .loop-rename, .loop-move, .loops-add input { font-size:16px; }
+  .loops-add input, .loops-add button { height:40px; }
   .loops-show-hidden { min-height:40px; }
 }
 /* Four views on a phone: tighter switch, shorter label. */

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '../hooks/useStore';
 import { useWork, workRequest } from '../lib/work';
+import { sync } from '../lib/sync-boot';
 import { ago, loopStateLabel, loopsSummary, matchesLoop, type LoopRow, type LoopSession, type LoopsResponse } from '../lib/open-loops';
 import './OpenLoopsView.css';
 
@@ -19,6 +20,7 @@ export default function OpenLoopsView({ active, query, onOpenCard }: Props) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [renaming, setRenaming] = useState<string | null>(null);
   const [draftName, setDraftName] = useState('');
+  const [newItem, setNewItem] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [now, setNow] = useState(Date.now());
@@ -52,6 +54,17 @@ export default function OpenLoopsView({ active, query, onOpenCard }: Props) {
   };
   const move = (session: LoopSession, key: string) => act(session.cardId, () => workRequest('/kanban/work/assign', { cardIds: [session.cardId], key }));
   const openInHerdr = (session: LoopSession) => act(session.cardId, () => work.openInHerdr(session.cardId, crypto.randomUUID(), session.openMode!));
+  const addItem = () => {
+    const title = newItem.trim();
+    if (!title || busy) return;
+    // The card is made on the server; pull it so it can be opened straight away.
+    void act('add', async () => { await workRequest('/kanban/work/item', { title }); setNewItem(''); await sync.sync(); });
+  };
+  const finishItem = (row: LoopRow) => act(row.id, async () => { await workRequest('/kanban/work/item/done', { id: row.cardId }); await sync.sync(); });
+  const openItem = async (id: string) => {
+    if (!store.cards.some((card) => card.id === id)) await sync.sync();
+    onOpenCard(id);
+  };
   const toggle = (id: string) => setExpanded((old) => { const next = new Set(old); if (next.has(id)) next.delete(id); else next.add(id); return next; });
 
   const rows = (data?.rows ?? []).filter((row) => matchesLoop(row, query)
@@ -66,6 +79,10 @@ export default function OpenLoopsView({ active, query, onOpenCard }: Props) {
       </header>
       {error && <p className="loops-notice is-error" role="alert">{error} <button type="button" onClick={() => void load()}>Try again</button></p>}
       {data && !data.bridgeOnline && <p className="loops-notice" role="status">Herdr connection unavailable. This is the last saved state; live activity is unconfirmed.</p>}
+      {!store.readOnly && <form className="loops-add" onSubmit={(event) => { event.preventDefault(); addItem(); }}>
+        <input aria-label="Add something that is not a tab" placeholder="Add something that isn’t a tab…" value={newItem} maxLength={200} onChange={(event) => setNewItem(event.target.value)} />
+        <button type="submit" disabled={!newItem.trim() || busy !== null}>{busy === 'add' ? 'Adding…' : 'Add'}</button>
+      </form>}
       <div className="loops-scroll">
         <div className="loops-list">
           {rows.map((row) => {
@@ -86,7 +103,8 @@ export default function OpenLoopsView({ active, query, onOpenCard }: Props) {
               {row.next && <p className="loop-next"><span className="loop-next-label">{row.nextLabel || 'Next'}</span>{row.next}</p>}
               <div className="loop-actions">
                 {row.state === 'look' && !row.hidden && <button type="button" className="loop-seen" disabled={busy !== null} onClick={() => void markSeen(row)}>{busy === row.id ? 'Marking seen…' : 'Mark seen'}</button>}
-                {row.kind === 'item' && row.cardId && <button type="button" onClick={() => onOpenCard(row.cardId!)}>Open</button>}
+                {row.kind === 'item' && row.cardId && !store.readOnly && <button type="button" className="loop-seen" disabled={busy !== null} onClick={() => void finishItem(row)}>{busy === row.id ? 'Finishing…' : 'Done'}</button>}
+                {row.kind === 'item' && row.cardId && <button type="button" onClick={() => void openItem(row.cardId!)}>Open</button>}
                 {row.kind === 'project' && lead && <button type="button" onClick={() => onOpenCard(lead.cardId)}>Read conversation</button>}
                 {row.kind === 'project' && lead?.openEnabled && lead.openMode && <button type="button" disabled={busy !== null} onClick={() => void openInHerdr(lead)}>{lead.openMode === 'resume' ? 'Resume in Herdr' : 'Open in Herdr'}</button>}
                 {row.kind === 'project' && <button type="button" className="loop-toggle" aria-expanded={open} aria-controls={`loop-sessions-${row.id}`} onClick={() => toggle(row.id)}>{visibleSessions.length} {visibleSessions.length === 1 ? 'session' : 'sessions'}</button>}

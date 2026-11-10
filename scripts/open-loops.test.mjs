@@ -289,3 +289,50 @@ test('the two lines per row are written by the local model when a turn ends', as
 	assert.equal((await row()).nextLabel, 'Waiting on me');
 	assert.equal(asked.length, 2);
 });
+
+test('things that are not a tab sit in the same list, and other assistants can read it', async (t) => {
+	const { accountStore } = await import('../shared/accounts.mjs');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'todos-open-loops-items-'));
+	const accounts = accountStore(dir, 'owner');
+	accounts.ensureWork('owner');
+	const bot = accounts.ensureBot('owner', 'claw');
+	const server = await startServer('server.js', { env: { DATA_DIR: dir, TODOS_USER: 'owner', TODOS_PASS: 'fixture-password', API_TOKEN: 'fixture-api', WORK_ENABLED: '1', TODOS_AI_URL: 'http://127.0.0.1:9' } });
+	t.after(async () => { await stopServer(server.child); fs.rmSync(dir, { recursive: true, force: true }); });
+	const bridge = fs.readFileSync(path.join(dir, 'work-bridge-token'), 'utf8').trim();
+	const external = fs.readFileSync(path.join(dir, 'external-token'), 'utf8').trim();
+	const send = async (route, { body, token = 'fixture-api', method } = {}) => {
+		const res = await fetch(server.base + route, { method: method || (body === undefined ? 'GET' : 'POST'), headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+		const text = await res.text();
+		let data; try { data = JSON.parse(text); } catch { data = text; }
+		return { status: res.status, data, type: res.headers.get('content-type') };
+	};
+	const talk = [event('u', 'user', 'Clean up the footer.', '2026-11-10T10:00:00.000Z'), event('r', 'reply', 'Both PRs pass CI.', '2026-11-10T10:01:00.000Z')];
+	assert.equal((await send('/kanban/work/bridge/sync', { body: payload([session('a', 'idle', talk)]), token: bridge })).status, 200);
+
+	const added = await send('/kanban/work/item', { body: { title: 'Reply to Erin about BF2026', notes: 'She asked on Friday.' } });
+	assert.equal(added.status, 200);
+	assert.equal((await send('/kanban/work/item', { body: { title: '  ' } })).status, 400);
+	let list = (await send('/kanban/work/loops')).data;
+	assert.deepEqual(list.rows.map((row) => [row.kind, row.state, row.name, row.what]), [['item', 'waiting', 'Reply to Erin about BF2026', 'She asked on Friday.'], ['project', 'quiet', 'global footer', 'Agent a']]);
+
+	const read = await send('/kanban/external/open-loops', { token: external });
+	assert.equal(read.status, 200);
+	assert.deepEqual(read.data.rows.map((row) => row.name), list.rows.map((row) => row.name), 'the external list is the same list');
+	assert.deepEqual(read.data.counts, { look: 0, working: 0, waiting: 1, quiet: 1 });
+	const markdown = await send('/kanban/external/open-loops?format=md', { token: external });
+	assert.match(markdown.type, /text\/markdown/);
+	assert.match(markdown.data, /^# Open loops\n[\s\S]*## Waiting on me\n\n- \*\*Reply to Erin about BF2026\*\*: She asked on Friday\.[\s\S]*## Quiet\n\n- \*\*global footer\*\*/);
+	assert.equal((await send('/kanban/external/open-loops', { token: 'wrong' })).status, 401);
+	assert.equal((await send('/kanban/external/open-loops', { token: bridge })).status, 401, 'the bridge token cannot read it');
+	assert.equal((await send('/kanban/external/cards', { token: bot.token })).status, 200, 'the bot token itself is valid');
+	assert.equal((await send('/kanban/external/open-loops', { token: bot.token })).status, 401, 'a workspace bot cannot read it');
+	assert.equal((await send('/kanban/external/open-loops', { token: external, body: {} })).status, 405, 'the endpoint is read-only');
+	assert.equal((await send('/kanban/work/item', { body: { title: 'x' }, token: external })).status, 403, 'the external token cannot add items');
+
+	const sessionCard = list.rows[1].sessions[0].cardId;
+	assert.equal((await send('/kanban/work/item/done', { body: { id: sessionCard } })).status, 404, 'a session is not an item');
+	const done = await send('/kanban/work/item/done', { body: { id: added.data.id } });
+	assert.deepEqual([done.status, done.data.status], [200, 'done']);
+	list = (await send('/kanban/work/loops')).data;
+	assert.deepEqual(list.rows.map((row) => row.name), ['global footer'], 'a finished item leaves the list');
+});

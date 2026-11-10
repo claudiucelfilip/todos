@@ -1,6 +1,6 @@
 import { createSherlock, REPLY_LABEL } from './shared/sherlock.mjs';
 import { groupedLabels, settleAutomations } from './shared/automations.mjs';
-import { WORKFLOW_LABELS, migrateLinkedNotes, migrateWorkflow, workflowStatus, workflowLabels, stageOf } from './shared/workflow.mjs';
+import { WORKFLOW_LABELS, migrateLinkedNotes, migrateWorkflow, workflowStatus, workflowLabels, stageOf, completionLabels } from './shared/workflow.mjs';
 // Todos — self-contained backend.
 //
 // Serves the built PWA from dist/ and the room-scoped kanban sync API (§13.3)
@@ -641,6 +641,42 @@ function openLoops({ includeHidden = false } = {}) {
   return { ...list, bridgeOnline: overview.bridgeOnline, generatedAt: new Date().toISOString() };
 }
 
+// Things that are not a tab live in the same list as ordinary cards of the Work room.
+function workItem(id) {
+  const card = typeof id === 'string' ? kb.state.cards[id] : null;
+  if (!card || card.archivedAt || card.ext?.key?.startsWith('herdr:') || kb.state.meta?.[card.id]?.deleted) throw new WorkError(404, 'not_found', 'Item not found');
+  return card;
+}
+function addWorkItem(body) {
+  const title = typeof body?.title === 'string' ? body.title.trim().replace(/\s*\n\s*/g, ' ').slice(0, 200) : '';
+  if (!title) throw new WorkError(400, 'invalid_input', 'title is required');
+  if (body?.notes !== undefined && typeof body.notes !== 'string') throw new WorkError(400, 'invalid_input', 'notes must be text');
+  return roomContext.run(WORK_ROOM.id, () => {
+    const ts = serverTs();
+    const labels = Object.values(kb.state.labels || {});
+    const stages = labels.some(label => label.id === 'work:todo') ? [] : WORK_STAGES;
+    const orders = columnOrders('todo');
+    const card = migrateWorkflow({
+      id: crypto.randomUUID(), title, notes: (body.notes || '').slice(0, 4000), status: 'todo',
+      order: Math.min(orders.length ? Math.min(...orders) - 1 : Infinity, -Date.now() / 1000),
+      items: [], labels: ['work:todo'], createdAt: ts, updatedAt: ts, completedAt: null, archivedAt: null,
+      someday: false, repeat: false, remindAt: null, remindedAt: null, titleBy: 'user', workflowVersion: 1, via: 'open-loops',
+    }, [...labels, ...stages]);
+    pushServer([...diffLabels([], stages, ts, 'server'), ...diffCards([], [card], ts, 'server')]);
+    return { id: card.id, title: card.title };
+  });
+}
+function finishWorkItem(body) {
+  return roomContext.run(WORK_ROOM.id, () => {
+    const card = workItem(body?.id);
+    const labels = Object.values(kb.state.labels || {});
+    const ts = serverTs(card.updatedAt);
+    const after = migrateWorkflow({ ...card, labels: completionLabels(card, true, labels), updatedAt: ts }, labels);
+    pushServer(diffCards([card], [after], ts, 'server'));
+    return { id: card.id, status: after.status };
+  });
+}
+
 // The two lines per row come from the local model, one row at a time, whenever a row's sessions have
 // stopped and its transcript moved on. A failed attempt is not repeated for the same transcript state.
 const LOOP_SUMMARY_RETRY_MS = 10 * 60_000;
@@ -731,6 +767,8 @@ async function workRoute(req, url, json) {
         return json({ ok: true, ...result });
       }
       if (p === '/kanban/work/bridge/events') return json({ ok: true, ...workStore.recordBridgeEvents(body) });
+      if (p === '/kanban/work/item') return json(addWorkItem(body));
+      if (p === '/kanban/work/item/done') return json(finishWorkItem(body));
       const methods = {
         '/kanban/work/seen': 'markSeen', '/kanban/work/looked': 'looked', '/kanban/work/project': 'setProject', '/kanban/work/assign': 'assign', '/kanban/work/ask': 'ask',
         '/kanban/work/open': 'open', '/kanban/work/check': 'check', '/kanban/work/cancel': 'cancel',
@@ -1728,6 +1766,7 @@ const ROUTES = [
   ['DELETE', '/kanban/external/card', 'external token', 'delete a card by ?id=, ?key= or ?title='],
   ['GET', '/kanban/external/cards', 'external token', 'find cards: ?q=, ?status=, ?label=, ?archived=1'],
   ['POST', '/kanban/external/status', 'external token', 'move a card to todo, doing or done'],
+  ['GET', '/kanban/external/open-loops', 'external token', 'the Work open-loops list (JSON, or ?format=md)'],
   ['POST', '/kanban/external/card/attach', 'external token', 'upload a file and attach it to a card'],
   ['DELETE', '/kanban/external/card/attach', 'external token', 'remove an attachment (?attachment=<id>)'],
   ['GET', '/kanban/external/asks', 'Claw or Lurch bot token', 'list pending questions in the bot workspace'],
@@ -2595,6 +2634,16 @@ async function handleRequest(req, res) {
         return { changed: true, request: entry };
       });
       return out.error ? json({ error: out.error }, out.status) : json(out);
+    }
+    // The open-loops list for other assistants: read-only, and never for the workspace bots.
+    if (p === '/kanban/external/open-loops') {
+      if (!tokenIs(req, API_TOKEN) && !tokenIs(req, EXTERNAL_TOKEN)) return json({ error: 'unauthorized' }, 401);
+      if (req.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
+      if (!workStore) return json({ error: 'not_found' }, 404);
+      const list = await serialize(() => publicLoops(openLoops({ includeHidden: url.searchParams.get('hidden') === '1' })));
+      if (url.searchParams.get('format') !== 'md') return json({ ok: true, ...list });
+      res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(loopsMarkdown(list, { at: list.generatedAt }));
     }
     if (p.startsWith('/kanban/external/')) {
       if (!authorizedExternal(req)) return json({ error: 'unauthorized' }, 401);
