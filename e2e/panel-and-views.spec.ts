@@ -4,10 +4,11 @@ import { boardCard, desktopOnly, expect, K, noteCard, openFromBoard, openView, p
 test('17. selection survives the view switch: panel, caret and scroll are untouched', async ({ app }) => {
   desktopOnly();
   await openFromBoard(app, 'd1', 'doing');
-  const add = panel(app).getByTestId('detail-add-items');
-  await add.click();
-  await add.pressSequentially('half typed');
-  await add.evaluate((t: HTMLTextAreaElement) => t.setSelectionRange(4, 4));
+  // The title holds the caret: leaving the add-items field would add its draft.
+  const title = panel(app).getByTestId('detail-title');
+  await title.click();
+  const titleText = await title.inputValue();
+  await title.evaluate((t: HTMLTextAreaElement) => t.setSelectionRange(4, 4));
   const scroller = panel(app).locator('.dt-scroll');
   const scrolled = await scroller.evaluate((s) => {
     s.scrollTop = Math.min(40, s.scrollHeight - s.clientHeight);
@@ -23,8 +24,8 @@ test('17. selection survives the view switch: panel, caret and scroll are untouc
   await expect(app.locator('.pane-board')).not.toHaveAttribute('inert', '');
 
   expect(await panel(app).evaluate((n) => (n as any).__same)).toBe(true); // never closed, never remounted
-  await expect(panel(app).getByTestId('detail-add-items')).toHaveValue('half typed');
-  expect(await panel(app).getByTestId('detail-add-items').evaluate((t: HTMLTextAreaElement) => t.selectionStart)).toBe(4);
+  await expect(title).toHaveValue(titleText);
+  expect(await title.evaluate((t: HTMLTextAreaElement) => t.selectionStart)).toBe(4);
   expect(await scroller.evaluate((s) => s.scrollTop)).toBe(scrolled);
   await expect(boardCard(app, 'd1')).toHaveClass(/(open|selected)/);
   expect(K('x')).toBe('v6-x');

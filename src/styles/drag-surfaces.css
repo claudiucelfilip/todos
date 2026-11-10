@@ -42,16 +42,16 @@
   border-radius:0;
   font-family:var(--font-ui);
 }
-:root .dt-row-ghost .dt-row { padding:12px; gap:10px; min-height:52px; border-radius:0; background:transparent; border-color:rgb(var(--editor-neutral) / 45%); box-shadow:none; }
+:root .dt-row-ghost .dt-row { padding:8px 12px; gap:10px; min-height:40px; border-radius:0; background:transparent; border-color:rgb(var(--editor-neutral) / 45%); box-shadow:none; }
 :root .dt-row-ghost :is(.dt-row-text,.dt-row-actions,.ref-open) { color:var(--ink); }
-:root .dt-row-ghost .dt-row-text { font-size:16px; }
-:root .dt-row-ghost .dt-row-actions { height:28px; margin:0; }
-:root .dt-row-ghost .dt-row-handle { position:absolute; left:2px; top:12px; width:8px; margin:0; }
+:root .dt-row-ghost .dt-row-text { font-size:15px; }
+:root .dt-row-ghost .dt-row-actions { height:28px; margin:-3px 0; }
+:root .dt-row-ghost .dt-row-handle { position:absolute; left:2px; top:8px; width:8px; margin:0; }
 :root .dt-row-ghost .dt-box { border-color:var(--line-2); }
 :root .app .dt-row-slot { height:3px; border:0; border-radius:0; background:var(--studio-accent); margin:0; box-shadow:0 0 0 1px var(--editor-material); }
 @media (max-width:899px) {
-  :root .dt-row-ghost .dt-row { position:relative; padding-right:52px; min-height:68px; }
-  :root .dt-row-ghost .dt-row-actions { position:absolute; top:0; right:0; width:44px; height:44px; }
+  :root .dt-row-ghost .dt-row { position:relative; padding-right:52px; min-height:56px; }
+  :root .dt-row-ghost .dt-row-actions { position:absolute; top:0; right:0; width:44px; height:44px; margin:0; }
 }
 
 /* Notices retain a darker tint while transmitting the blurred board. */

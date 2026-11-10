@@ -1,7 +1,7 @@
-// §7.4 — the add-items field at the top of a card's checklist. Enter commits
-// (one item per non-empty line); Shift+Enter inserts a line break on desktop.
+// §7.4 — the add-items field at the top of a card's checklist. Enter or leaving the field
+// commits (one item per non-empty line); Shift+Enter inserts a line break on desktop.
 // Typing [[ links an existing card as a to do, or creates a new one.
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
 import { actions, state, useStore } from '../hooks/useStore';
 import { useLinkShortcuts } from './LinkPrompt';
 import { useDropdownPresence } from '../hooks/useDropdownPresence';
@@ -70,10 +70,14 @@ export default function AddItemsField({ cardId, phone, autoFocus }: Props) {
   if (linking) lastLink.current = { query, matches };
   const [pick, setPick] = useState(0);
   useEffect(() => setPick(0), [query, linking]);
+  // Set when the blur that follows must keep the draft: Esc, or a click away from an open [[ list.
+  const keepDraft = useRef(false);
   useEffect(() => {
     if (!linking) return;
     const outside = (event: PointerEvent) => {
-      if (!ref.current?.parentElement?.contains(event.target as Node)) setKeptAt(tokenAt);
+      if (ref.current?.parentElement?.contains(event.target as Node)) return;
+      keepDraft.current = true;
+      setKeptAt(tokenAt);
     };
     document.addEventListener('pointerdown', outside, true);
     return () => document.removeEventListener('pointerdown', outside, true);
@@ -130,14 +134,23 @@ export default function AddItemsField({ cardId, phone, autoFocus }: Props) {
     if (autoFocus) ref.current?.focus();
   }, [autoFocus, cardId]);
 
-  const commit = () => {
+  const commit = (refocus = true) => {
     if (!draft.trim()) return;
     addItem(cardId, draft);
     setDraft('');
-    ref.current?.focus();
+    if (refocus) ref.current?.focus();
+  };
+
+  // Leaving the field adds what was typed. Esc, an open [[ link or ⌘K prompt keep the draft.
+  const onBlur = (e: FocusEvent<HTMLTextAreaElement>) => {
+    if (keepDraft.current) return void (keepDraft.current = false);
+    if (document.activeElement === e.currentTarget) return; // the window lost focus, not the field
+    if (linking || e.currentTarget.parentElement?.contains(e.relatedTarget)) return;
+    commit(false);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    keepDraft.current = e.key === 'Escape'; // App's Esc handler blurs the field next
     if (linking) {
       const n = matches.length + 1; // the matches and "New to do"
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -199,6 +212,9 @@ export default function AddItemsField({ cardId, phone, autoFocus }: Props) {
           setDraft(v);
         }}
         onKeyDown={onKeyDown}
+        onBlur={onBlur}
+        onKeyUp={() => (keepDraft.current = false)}
+        onFocus={() => (keepDraft.current = false)}
         onPaste={links.onPaste}
         aria-label="Add items"
       />
@@ -244,7 +260,7 @@ export default function AddItemsField({ cardId, phone, autoFocus }: Props) {
           type="button"
           className="dt-add-many"
           onPointerDown={(e) => e.preventDefault()}
-          onClick={commit}
+          onClick={() => commit()}
         >
           Add {lines} items
         </button>
