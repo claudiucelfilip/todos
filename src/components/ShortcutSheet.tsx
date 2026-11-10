@@ -30,7 +30,7 @@ export default function ShortcutSheet({ onClose }: { onClose(): void }) {
           <button className="mono shortcut-esc" onClick={onClose}>esc</button>
         </div>
         <dl className="shortcut-list">
-          {[...ROWS, ...(currentRoom()?.work ? [['⌘3', 'Discussions']] as [string, string][] : [])].map(([k, v]) => (
+          {[...ROWS, ...(currentRoom()?.work ? [['⌘3', 'Discussions'], ['⌘4', 'Open loops']] as [string, string][] : [])].map(([k, v]) => (
             <div key={k} className="shortcut-row">
               <dt className="mono">{k}</dt>
               <dd>{v}</dd>

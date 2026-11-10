@@ -84,6 +84,7 @@ import { accountStore } from './shared/accounts.mjs';
 import { createWorkStore, WorkError } from './shared/work-store.mjs';
 import { catchupPrompt, cleanCatchupSummary, deterministicCatchup } from './shared/work-activity.mjs';
 import { WORK_STAGES, workLabels, projectWorkCard } from './shared/work-board.mjs';
+import { buildOpenLoops, loopsMarkdown } from './shared/open-loops.mjs';
 import { planWorkPending } from './shared/work-pending.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -630,6 +631,15 @@ function archiveQuietWorkSessions() {
   });
 }
 
+/** The open-loops list: the same rows for the app and for other assistants. */
+function openLoops({ includeHidden = false } = {}) {
+  const overview = workStore.overview();
+  const list = roomContext.run(WORK_ROOM.id, () => buildOpenLoops({
+    sessions: overview.sessions, cards: kb.state.cards, labels: Object.values(kb.state.labels || {}), ...workStore.projectData(), includeHidden,
+  }));
+  return { ...list, bridgeOnline: overview.bridgeOnline, generatedAt: new Date().toISOString() };
+}
+
 async function workRoute(req, url, json) {
   if (!workStore) return json({ error: 'Work tracking is not enabled.' }, 404);
   const p = url.pathname, bridgeRoute = p.startsWith('/kanban/work/bridge/');
@@ -649,6 +659,7 @@ async function workRoute(req, url, json) {
   try {
     if (req.method === 'GET') {
       if (p === '/kanban/work') return json(workStore.overview());
+      if (p === '/kanban/work/loops') return json(openLoops({ includeHidden: url.searchParams.get('hidden') === '1' }));
       if (p === '/kanban/work/conversation') return json(workStore.conversation(url.searchParams.get('id')));
       if (p === '/kanban/work/activity') return json(workStore.activity({
         since: activityCursorParam(url, 'since', true),
@@ -685,7 +696,7 @@ async function workRoute(req, url, json) {
       }
       if (p === '/kanban/work/bridge/events') return json({ ok: true, ...workStore.recordBridgeEvents(body) });
       const methods = {
-        '/kanban/work/seen': 'markSeen', '/kanban/work/looked': 'looked', '/kanban/work/ask': 'ask',
+        '/kanban/work/seen': 'markSeen', '/kanban/work/looked': 'looked', '/kanban/work/project': 'setProject', '/kanban/work/assign': 'assign', '/kanban/work/ask': 'ask',
         '/kanban/work/open': 'open', '/kanban/work/check': 'check', '/kanban/work/cancel': 'cancel',
         '/kanban/work/bridge/claim': 'claim', '/kanban/work/bridge/result': 'result',
       };

@@ -126,3 +126,92 @@ test('the server archives quiet seen sessions and brings them back on new work',
 	assert.equal((await card(id)).archivedAt, null, 'new work brings the card back');
 	assert.equal((await call('/kanban/work')).data.sessions[0].autoArchivedAt, undefined);
 });
+
+test('sessions group into project rows, with the room\'s own cards alongside', async () => {
+	const { buildOpenLoops, defaultProjectKey, loopsMarkdown, summaryEvidence } = await import('../shared/open-loops.mjs');
+	const { WORK_STAGES } = await import('../shared/work-board.mjs');
+	const at = (minutes) => new Date(Date.parse('2026-11-10T10:00:00.000Z') + minutes * 60_000).toISOString();
+	const make = (cardId, tab, extra = {}) => ({
+		cardId, bridgeId: 'b', workspaceId: 'w', workspace: 'wpcom-git', tabId: `t-${cardId}`, tab, agent: 'claude', title: `Session ${cardId}`,
+		state: 'idle', needsLook: false, needsYou: false, empty: false, unread: 0, latestSeq: 3, lastActivityAt: at(0), updatedAt: at(0),
+		latestRequest: `Request ${cardId}`, summary: `Reply ${cardId}`, replyTail: `Tail ${cardId}?`, ...extra,
+	});
+	const sessions = [
+		make('footer-1', 'global footer', { lastActivityAt: at(5) }),
+		make('footer-2', 'Global Footer', { needsLook: true, lookKind: 'question', turnEndedAt: at(9), lastActivityAt: at(9) }),
+		make('eight-1', '8', { state: 'working', lastActivityAt: at(3) }),
+		make('eight-2', '8', { lastActivityAt: at(2) }),
+		make('stray', '9', { lastActivityAt: at(1) }),
+		make('blank', 'cache', { empty: true }),
+		make('gone', 'old tab'), make('finished', 'shipped'),
+	];
+	const card = (id, extra = {}) => ({ id, title: `Card ${id}`, labels: ['work:following'], status: 'doing', items: [], notes: '', archivedAt: null, ...extra });
+	const cards = Object.fromEntries([
+		...sessions.map((session) => [session.cardId, card(session.cardId, { ext: { key: `herdr:${session.cardId}` } })]),
+		['photos', card('photos', { title: 'Post the meetup photos', labels: ['work:todo'], status: 'todo', notes: 'Nuremberg channel.\nMore.', items: [{ text: 'Pick ten', done: true }, { text: 'Upload them', done: false }], order: 1 })],
+		['closed', card('closed', { labels: ['work:done'], status: 'done' })],
+	]);
+	cards.gone.archivedAt = at(0);
+	cards.finished.labels = ['work:done'];
+	const footerKey = defaultProjectKey(sessions[0]);
+	assert.equal(footerKey, defaultProjectKey(sessions[1]), 'the same tab name is one project whatever its case or tab id');
+	assert.notEqual(defaultProjectKey(sessions[2]), defaultProjectKey(sessions[3]), 'numbered tabs give each session its own row');
+
+	const input = { sessions, cards, labels: WORK_STAGES, projects: { [footerKey]: { name: 'Global footer cleanup' } }, projectOf: { stray: footerKey } };
+	const list = buildOpenLoops(input);
+	assert.deepEqual(list.rows.map((row) => [row.state, row.name]), [
+		['look', 'Global footer cleanup'], ['working', 'Card eight-1'], ['waiting', 'Post the meetup photos'], ['quiet', 'Card eight-2'],
+	]);
+	assert.deepEqual(list.counts, { look: 1, working: 1, waiting: 1, quiet: 1 });
+	assert.equal(list.hiddenCount, 3, 'empty, archived and done sessions are hidden');
+	const footer = list.rows[0];
+	assert.deepEqual(footer.sessions.map((session) => session.cardId), ['footer-2', 'footer-1', 'stray'], 'a moved session joins the row');
+	assert.equal(footer.lookKind, 'question');
+	assert.equal(footer.what, 'Request footer-2');
+	assert.equal(footer.next, 'Tail footer-2?', 'a question row shows how the reply ends');
+	const item = list.rows[2];
+	assert.deepEqual([item.kind, item.what, item.next, item.cardId], ['item', 'Nuremberg channel.', 'Upload them', 'photos']);
+
+	const all = buildOpenLoops({ ...input, includeHidden: true });
+	assert.equal(all.rows.filter((row) => row.hidden).length, 3);
+	assert.deepEqual(all.counts, list.counts, 'hidden rows are not counted');
+
+	// A generated summary shows until the sessions move on; then the next step falls back to the latest reply.
+	const summaryFor = summaryEvidence(sessions.filter((session) => ['footer-1', 'footer-2', 'stray'].includes(session.cardId)));
+	const summarized = { ...input, projects: { [footerKey]: { name: 'Global footer cleanup', what: 'Removing the old footer code.', next: 'Say which PR to mark ready.', summaryFor } } };
+	assert.deepEqual([buildOpenLoops(summarized).rows[0].what, buildOpenLoops(summarized).rows[0].next], ['Removing the old footer code.', 'Say which PR to mark ready.']);
+	const moved = { ...summarized, sessions: sessions.map((session) => session.cardId === 'footer-2' ? { ...session, latestSeq: 9 } : session) };
+	assert.deepEqual([buildOpenLoops(moved).rows[0].what, buildOpenLoops(moved).rows[0].next], ['Removing the old footer code.', 'Tail footer-2?']);
+
+	const markdown = loopsMarkdown(list, { at: at(10) });
+	assert.match(markdown, /## Needs my look\n\n- \*\*Global footer cleanup\*\*: Request footer-2\n {2}- Next: Tail footer-2\?/);
+	assert.match(markdown, /## Waiting on me\n\n- \*\*Post the meetup photos\*\*/);
+});
+
+test('rows can be renamed and sessions moved through the Work API', async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'todos-open-loops-rows-'));
+	const server = await startServer('server.js', { env: { DATA_DIR: dir, TODOS_USER: 'owner', TODOS_PASS: 'fixture-password', API_TOKEN: 'fixture-api', WORK_ENABLED: '1' } });
+	t.after(async () => { await stopServer(server.child); fs.rmSync(dir, { recursive: true, force: true }); });
+	const bridge = fs.readFileSync(path.join(dir, 'work-bridge-token'), 'utf8').trim();
+	const call = async (route, body, token = 'fixture-api') => {
+		const res = await fetch(server.base + route, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+		return { status: res.status, data: await res.json() };
+	};
+	const talk = (key) => [event(`${key}-u`, 'user', `Request ${key}`, '2026-11-10T10:00:00.000Z'), event(`${key}-r`, 'reply', `Reply ${key}`, '2026-11-10T10:01:00.000Z')];
+	const sessions = [session('a', 'idle', talk('a')), session('b', 'idle', talk('b')), session('c', 'idle', talk('c'), { tab: '8' }), session('d', 'idle', [], { tab: '8' })];
+	assert.equal((await call('/kanban/work/bridge/sync', payload(sessions), bridge)).status, 200);
+	let list = (await call('/kanban/work/loops')).data;
+	assert.deepEqual(list.rows.map((row) => [row.name, row.sessions.length]).sort(), [['Agent c', 1], ['global footer', 2]]);
+	assert.equal(list.hiddenCount, 1);
+	const footer = list.rows.find((row) => row.sessions.length === 2);
+	const single = list.rows.find((row) => row.sessions.length === 1);
+	assert.equal((await call('/kanban/work/project', { key: footer.id, name: 'Global footer cleanup' })).status, 200);
+	assert.equal((await call('/kanban/work/assign', { cardIds: [single.sessions[0].cardId], key: footer.id })).status, 200);
+	list = (await call('/kanban/work/loops')).data;
+	assert.deepEqual(list.rows.map((row) => [row.name, row.sessions.length]), [['Global footer cleanup', 3]]);
+	assert.equal((await call('/kanban/work/assign', { cardIds: [single.sessions[0].cardId], key: 'own' })).status, 200);
+	assert.equal((await call('/kanban/work/loops')).data.rows.length, 2);
+	assert.equal((await call('/kanban/work/project', { key: 'nonsense', name: 'x' })).status, 400);
+	assert.equal((await call('/kanban/work/loops?hidden=1')).data.rows.filter((row) => row.hidden).length, 1);
+	assert.equal((await call('/kanban/work/loops', undefined, 'wrong-token')).status, 403);
+});

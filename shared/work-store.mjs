@@ -312,6 +312,12 @@ function normalizeSession(input) {
 }
 
 function normalizeBridgeId(value) { return string(value, 'bridgeId', 200); }
+const MAX_PROJECTS = 2_000;
+function projectKey(value) {
+	const key = string(value, 'key', 600);
+	if (!/^(?:tab|card|p):/.test(key)) fail(400, 'invalid_input', 'key must name a project row');
+	return key;
+}
 
 function online(connection, at) {
 	return !!connection && Date.parse(at) - Date.parse(connection.lastSeenAt) <= BRIDGE_ONLINE_MS && Date.parse(at) >= Date.parse(connection.lastSeenAt);
@@ -376,6 +382,7 @@ function sessionView(store, card, at = store.updatedAt) {
 		...(card.summary ? { summary: card.summary } : {}),
 		...(card.latestRequest ? { latestRequest: card.latestRequest } : {}),
 		...(card.lastReplyAt ? { lastReplyAt: card.lastReplyAt } : {}),
+		...(card.latestReplyMarker ? { replyTail: lastLine(card.latestReplyMarker.text).slice(0, 400) } : {}),
 		...(card.lastCheckRequestedAt ? { lastCheckRequestedAt: card.lastCheckRequestedAt } : {}),
 		needsYou,
 		needsLook: needsLook(card),
@@ -400,6 +407,8 @@ function normalizeLoaded(data) {
 		throw new Error('Unsupported or corrupt Work store file');
 	}
 	data.mergedCards ||= {};
+	data.projects ||= {};
+	data.projectOf ||= {};
 	data.activity ||= [];
 	data.activityCursor ??= data.activity.at(-1)?.cursor || 0;
 	data.activitySeen ||= {};
@@ -485,7 +494,7 @@ function normalizeLoaded(data) {
 export function createWorkStore({ file, now = () => new Date() } = {}) {
 	if (typeof file !== 'string' || !file) throw new TypeError('file is required');
 	const clock = () => nowIso(now);
-	let data = { version: VERSION, updatedAt: clock(), nextSeq: 1, cards: {}, sourceOwners: {}, connections: {}, commands: {}, mergedCards: {}, activity: [], activityCursor: 0, activitySeen: {}, activitySummaries: {}, activityInitialized: true };
+	let data = { version: VERSION, updatedAt: clock(), nextSeq: 1, cards: {}, sourceOwners: {}, connections: {}, commands: {}, mergedCards: {}, projects: {}, projectOf: {}, activity: [], activityCursor: 0, activitySeen: {}, activitySummaries: {}, activityInitialized: true };
 	let persistActivityMigration = false;
 	if (fs.existsSync(file)) {
 		try {
@@ -1124,6 +1133,37 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 			}
 			persist();
 			return { sessions: list.map((card) => sessionView(data, card, at)) };
+		},
+
+		projectData() { return { projects: clone(data.projects), projectOf: clone(data.projectOf) }; },
+
+		// Rename a row; an empty name returns it to the automatic one.
+		setProject({ key, name }) {
+			const id = projectKey(key);
+			const clean = name == null ? '' : string(name, 'name', 80, { empty: true });
+			const project = own(data.projects, id) ? data.projects[id] : {};
+			if (clean) project.name = clean; else delete project.name;
+			safeSet(data.projects, id, project);
+			if (Object.keys(data.projects).length > MAX_PROJECTS) fail(503, 'capacity', 'Too many Work projects are stored');
+			persist();
+			return { key: id, name: project.name ?? null };
+		},
+
+		// Move sessions to another row; the choice sticks until it is changed.
+		assign({ cardIds, key }) {
+			const list = boundedArray(cardIds, 'cardIds', 200).map((id) => getCard(id));
+			const target = key === 'own' ? null : projectKey(key);
+			for (const card of list) safeSet(data.projectOf, card.cardId, target || `card:${card.cardId}`);
+			persist();
+			return { assigned: list.length };
+		},
+
+		setProjectSummary({ key, what, next, summaryFor }) {
+			const id = projectKey(key);
+			const project = own(data.projects, id) ? data.projects[id] : {};
+			Object.assign(project, { what: string(what, 'what', 240), next: string(next, 'next', 240), summaryFor: string(summaryFor, 'summaryFor', 20_000), summaryAt: clock() });
+			safeSet(data.projects, id, project);
+			persist();
 		},
 
 		// Sessions quiet for `days` with nothing waiting; the caller checks the board card before archiving.

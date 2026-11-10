@@ -81,6 +81,7 @@ interface WorkContextValue extends WorkResponse {
 
 const EMPTY: WorkResponse = { enabled: false, bridgeOnline: false, connections: [], sessions: [] };
 const WorkContext = createContext<WorkContextValue | null>(null);
+export const workRequest = request;
 async function request<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch(path, body === undefined ? { credentials: 'same-origin' } : {
     method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),

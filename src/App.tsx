@@ -35,6 +35,7 @@ import ArchiveView from './components/ArchiveView';
 import Toast from './components/Toast';
 import WorkToolbar from './components/WorkToolbar';
 import DiscussionsView from './components/DiscussionsView';
+import OpenLoopsView from './components/OpenLoopsView';
 import { WorkProvider } from './lib/work';
 import { parseWorkFilter, workFilterStorageKey } from './lib/work-helpers';
 import ShortcutSheet from './components/ShortcutSheet';
@@ -58,15 +59,17 @@ const VERSION_KEY = 'kept.version';
 const VIEW_KEY = 'kept.view'; // Legacy fallback; new view choices are scoped by account and room.
 const ACTIVE_CARD_KEY = 'kept.phoneCard';
 const phoneCardKey = () => `${ACTIVE_CARD_KEY}:${currentAccount()?.user || 'local'}:${currentRoom()?.id || 'personal'}`;
-type View = 'board' | 'notes' | 'discussions';
+type View = 'board' | 'notes' | 'discussions' | 'loops';
+/** Work-only views that replace the board and notes panes. */
+const isListView = (v: View) => v === 'discussions' || v === 'loops';
 const viewKey = () => `${VIEW_KEY}:${currentAccount()?.user || 'local'}:${currentRoom()?.id || 'personal'}`;
 
 function readView(): View {
   try {
     if (/^#\/?notes$/.test(location.hash)) return 'notes';
     const saved = sessionStorage.getItem(viewKey()) || sessionStorage.getItem(VIEW_KEY);
-    if (saved === 'discussions' && currentRoom()?.work) return 'discussions';
-    return saved === 'notes' ? 'notes' : currentRoom()?.work && !saved ? 'discussions' : 'board';
+    if ((saved === 'discussions' || saved === 'loops') && currentRoom()?.work) return saved;
+    return saved === 'notes' ? 'notes' : currentRoom()?.work && !saved ? 'loops' : 'board';
   } catch {
     return 'board';
   }
@@ -218,7 +221,7 @@ export default function App() {
     try { localStorage.setItem(workFilterStorageKey(currentAccount()?.user || 'local', currentRoom()?.id || 'personal'), JSON.stringify(store.labelFilter)); } catch { /* storage blocked */ }
   }, [roomScope, store.labelFilter]);
   const setView = useCallback((v: View, resetBoard = true) => {
-    if (v === 'discussions' && !currentRoom()?.work) return;
+    if (isListView(v) && !currentRoom()?.work) return;
     if (v === 'board' && resetBoard) {
       if (!currentRoom()?.work) actions.setLabelFilter(initialBoardSelection(false, null, store.labels) ?? []);
     }
@@ -503,9 +506,9 @@ export default function App() {
         (document.querySelector('[data-testid=search]') as HTMLInputElement | null)?.focus();
         return;
       }
-      if (!e.shiftKey && (e.key === '1' || e.key === '2' || (e.key === '3' && currentRoom()?.work))) {
+      if (!e.shiftKey && (e.key === '1' || e.key === '2' || ((e.key === '3' || e.key === '4') && currentRoom()?.work))) {
         e.preventDefault();
-        setView(e.key === '1' ? 'board' : e.key === '2' ? 'notes' : 'discussions');
+        setView(e.key === '1' ? 'board' : e.key === '2' ? 'notes' : e.key === '3' ? 'discussions' : 'loops');
       }
     };
     window.addEventListener('keydown', onKey);
@@ -616,7 +619,7 @@ export default function App() {
   );
 
   return (
-    <WorkProvider key={`${currentAccount()?.user || 'local'}:${currentRoom()?.id || 'personal'}`} following={view === 'discussions'}>
+    <WorkProvider key={`${currentAccount()?.user || 'local'}:${currentRoom()?.id || 'personal'}`} following={isListView(view)}>
     <div
       ref={appRef}
       className={`app${phone ? ' phone' : ' desktop'}`}
@@ -647,7 +650,7 @@ export default function App() {
         <DelayedLoading />
       ) : !phone ? (
         // §11.14: both views stay mounted side by side and slide; the hidden one is inert.
-        <div className="panes" data-view={view} {...(view === 'discussions' ? { inert: '', 'aria-hidden': true } : {})}>
+        <div className="panes" data-view={view} {...(isListView(view) ? { inert: '', 'aria-hidden': true } : {})}>
           <div className="panes-track">
             <div className="pane pane-board" {...(view === 'board' ? {} : { inert: '', 'aria-hidden': true })}>
               {board}
@@ -669,8 +672,9 @@ export default function App() {
       )}
 
       {currentRoom()?.work && <DiscussionsView active={view === 'discussions'} query={query} onQueryChange={setQuery} labelFilter={discussionLabelFilter} onLabelFilterChange={setDiscussionLabelFilter} onOpenCard={openCard} />}
+      {currentRoom()?.work && <OpenLoopsView active={view === 'loops'} query={query} onOpenCard={openCard} />}
 
-      {view !== 'discussions' && !store.readOnly && !detailCard && !assistantOpen && !(phone && searchOpen) && (
+      {!isListView(view) && !store.readOnly && !detailCard && !assistantOpen && !(phone && searchOpen) && (
         <Composer
           phone={phone}
           view={view}
@@ -681,7 +685,7 @@ export default function App() {
           }}
         />
       )}
-      {phone && searchOpen && view !== 'discussions' && <PhoneSearch query={query} onOpen={openCard} />}
+      {phone && searchOpen && !isListView(view) && <PhoneSearch query={query} onOpen={openCard} />}
       {detailCard && (
         <CardDetailPanel
           card={detailCard}
