@@ -65,11 +65,11 @@ export function WorkCardStatus({ cardId, readOnly = false }: { cardId: string; r
     } catch (cause) { setOpenError((cause as Error).message); }
     finally { setOpening(false); }
   };
-  return <span className={`work-card-state${session.needsYou ? ' needs-you' : ''}`} title={`${session.agent} · ${stateLabel(session.state)}${session.unread ? ` · ${session.unread} unread` : ''}`}>
+  return <span className={`work-card-state${session.needsYou || session.needsLook ? ' needs-you' : ''}`} title={`${session.agent} · ${stateLabel(session.state)}${session.unread ? ` · ${session.unread} unread` : ''}`}>
     <span className="work-card-dot" aria-hidden="true" />
     <strong className="work-card-agent">{session.agent}</strong>
     <span>{stateLabel(session.state)}</span>
-    {session.needsYou && <span>Needs attention</span>}
+    {session.needsLook ? <span>Needs your look</span> : session.needsYou && <span>Needs attention</span>}
     {session.unread > 0 && <span className="work-card-unread">{session.unread} unread</span>}
     {preview && <span className="work-card-preview" title={preview}>{preview}</span>}
     {!readOnly && openAction.enabled && openMode && <button type="button" className="work-card-open" onPointerDown={(event) => event.stopPropagation()} onClick={openDiscussion} disabled={opening || pendingOpen} aria-label={`${openAction.label}: ${session.title || session.agent}`} title={openMode === 'resume' ? 'Resume this session in Herdr' : 'Open this session in Herdr'}>{opening || pendingOpen ? 'Opening…' : openMode === 'resume' ? 'Resume' : 'Open'}</button>}

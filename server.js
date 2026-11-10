@@ -1,6 +1,6 @@
 import { createSherlock, REPLY_LABEL } from './shared/sherlock.mjs';
 import { groupedLabels, settleAutomations } from './shared/automations.mjs';
-import { WORKFLOW_LABELS, migrateLinkedNotes, migrateWorkflow, workflowStatus, workflowLabels } from './shared/workflow.mjs';
+import { WORKFLOW_LABELS, migrateLinkedNotes, migrateWorkflow, workflowStatus, workflowLabels, stageOf } from './shared/workflow.mjs';
 // Todos — self-contained backend.
 //
 // Serves the built PWA from dist/ and the room-scoped kanban sync API (§13.3)
@@ -583,12 +583,19 @@ function projectWorkSessions(sessions) {
     for (const label of [...WORK_STAGES, ...source]) byId.set(label.id, { ...byId.get(label.id), ...label });
     const nextLabels = [...byId.values()];
     const actions = diffLabels(labels, nextLabels, serverTs(), 'server');
+    const revived = [];
     for (const session of sessions) {
       if (kb.state.meta?.[session.cardId]?.deleted) continue;
       const before = kb.state.cards[session.cardId];
       const after = projectWorkCard(session, before, nextLabels);
+      // An auto-archived session comes back when it works again or shows newer activity.
+      if (session.autoArchivedAt && (session.state === 'working' || session.needsLook || Date.parse(session.lastActivityAt) > Date.parse(session.autoArchivedAt))) {
+        if (after.archivedAt) after.archivedAt = null;
+        revived.push({ cardId: session.cardId, archived: false });
+      }
       actions.push(...diffCards(before ? [before] : [], [after], serverTs(before?.updatedAt), 'server'));
     }
+    if (revived.length) workStore.setAutoArchive(revived);
     for (const { mergedCardId } of workStore.mergedCards()) {
       const before = kb.state.cards[mergedCardId];
       if (!before || before.archivedAt || kb.state.meta?.[mergedCardId]?.deleted) continue;
@@ -596,6 +603,30 @@ function projectWorkSessions(sessions) {
       actions.push(...diffCards([before], [{ ...before, archivedAt, updatedAt: archivedAt }], archivedAt, 'server'));
     }
     if (actions.length) pushServer(actions);
+  });
+}
+
+// Quiet sessions leave the board after WORK_ARCHIVE_DAYS; only cards still in Following are touched.
+const WORK_ARCHIVE_DAYS = Number(process.env.WORK_ARCHIVE_DAYS) || 7;
+function archiveQuietWorkSessions() {
+  if (!WORK_ROOM) return 0;
+  return roomContext.run(WORK_ROOM.id, () => {
+    const labels = Object.values(kb.state.labels || {});
+    const actions = [], changes = [];
+    for (const { cardId, autoArchivedAt } of workStore.archiveCandidates({ days: WORK_ARCHIVE_DAYS })) {
+      const card = kb.state.cards[cardId];
+      if (!card || kb.state.meta?.[cardId]?.deleted) continue;
+      if (card.archivedAt) continue;
+      // Restored by hand after an automatic archive: leave it alone for another period.
+      if (autoArchivedAt) { changes.push({ cardId, archived: false, holdDays: WORK_ARCHIVE_DAYS }); continue; }
+      if (stageOf(card, labels)?.id !== 'work:following') continue;
+      const archivedAt = serverTs(card.updatedAt);
+      actions.push(...diffCards([card], [{ ...card, archivedAt, updatedAt: archivedAt }], archivedAt, 'server'));
+      changes.push({ cardId, archived: true });
+    }
+    if (changes.length) workStore.setAutoArchive(changes);
+    if (actions.length) pushServer(actions);
+    return actions.length;
   });
 }
 
@@ -654,7 +685,7 @@ async function workRoute(req, url, json) {
       }
       if (p === '/kanban/work/bridge/events') return json({ ok: true, ...workStore.recordBridgeEvents(body) });
       const methods = {
-        '/kanban/work/seen': 'markSeen', '/kanban/work/ask': 'ask',
+        '/kanban/work/seen': 'markSeen', '/kanban/work/looked': 'looked', '/kanban/work/ask': 'ask',
         '/kanban/work/open': 'open', '/kanban/work/check': 'check', '/kanban/work/cancel': 'cancel',
         '/kanban/work/bridge/claim': 'claim', '/kanban/work/bridge/result': 'result',
       };
@@ -2621,6 +2652,11 @@ for (const name of ['claw', 'lurch']) {
   if (room) roomContext.run(room, () => { migratePendingBotAsks(); reconcileBotReplyLabels(); });
 }
 if (WORK_ROOM) projectWorkSessions(workStore.overview().sessions);
+if (WORK_ROOM) {
+  const tidy = () => void serialize(() => archiveQuietWorkSessions()).catch((error) => console.error(`Work archive check failed: ${error.message}`));
+  tidy();
+  setInterval(tidy, Number(process.env.WORK_ARCHIVE_TICK_MS) || 3_600_000).unref();
+}
 
 server.listen(PORT, HOST, () => {
   void checkAllReminders(); // once on start: sends what was missed while down (< 12 h late)

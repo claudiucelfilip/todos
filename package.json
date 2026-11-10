@@ -41,7 +41,7 @@
     "test:sherlock": "node --test scripts/sherlock.test.mjs scripts/sherlock-server.test.mjs",
     "test:bot-workspaces": "node --test scripts/bot-workspaces.test.mjs",
     "test:appearance": "tsx scripts/appearance.test.ts",
-    "test:work": "node --test scripts/work-store.test.mjs scripts/work-server.test.mjs scripts/herdr-bridge.test.mjs scripts/herdr-restore.test.mjs scripts/install-work-bridge.test.mjs scripts/work-pending.test.mjs scripts/work-pending-server.test.mjs scripts/work-activity.test.mjs scripts/work-activity-server.test.mjs && tsx scripts/work-ui.test.ts && tsx scripts/discussions.test.ts",
+    "test:work": "node --test scripts/work-store.test.mjs scripts/work-server.test.mjs scripts/herdr-bridge.test.mjs scripts/herdr-restore.test.mjs scripts/install-work-bridge.test.mjs scripts/work-pending.test.mjs scripts/work-pending-server.test.mjs scripts/work-activity.test.mjs scripts/work-activity-server.test.mjs scripts/open-loops.test.mjs && tsx scripts/work-ui.test.ts && tsx scripts/discussions.test.ts",
     "test:security": "node --test scripts/security-startup.test.mjs"
   },
   "dependencies": {

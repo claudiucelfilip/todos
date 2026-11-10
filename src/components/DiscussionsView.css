@@ -120,12 +120,16 @@
   .discussions-view .discussion-excerpt { margin:0 14px; }
   .discussions-view .discussion-keep { min-width:40px; height:40px; }
   .discussions-view .discussion-row-actions button { min-height:40px; }
-  .discussions-view .discussion-bottom > :last-child { display:none; }
+  .discussions-view .discussion-bottom > span:last-child:not(:first-child) { display:none; }
 }
 @media (prefers-reduced-motion:reduce) { .discussions-view button:active:not(:disabled) { transform:none; } }
 
 .discussion-offline { margin:10px 0 0; color:var(--muted); font:400 12px/18px var(--font-ui); }
 .discussion-notice button { margin-left:12px; background:transparent; border:1px solid var(--line); padding:4px 8px; }
 .discussion-attention { font-weight:600; }
+.discussions-view .discussion-look { color:var(--studio-accent); }
+.discussions-view .discussion-row-actions .discussion-mark-seen { color:var(--studio-accent); font-weight:600; text-decoration-color:currentColor; }
+.discussions-view .discussion-show-hidden { border:0; background:transparent; padding:0; font:inherit; color:var(--muted); text-decoration:underline; text-decoration-color:var(--line); text-underline-offset:4px; cursor:pointer; }
+@media(max-width:899px) { .discussions-view .discussion-show-hidden { min-height:40px; } }
 @media(max-width:899px) { .discussions-view input { font-size:16px !important; } :root .app.phone:has([data-view-key="discussions"]) .view-switch button { padding-inline:6px; font-size:14px; } :root .app.phone:has([data-view-key="discussions"]) .topbar-title:has(.room-switch) { flex-basis:36px; } :root .app.phone:has([data-view-key="discussions"]) .room-switch { width:36px; } }
 @media(max-width:379px) { :root .app.phone:has([data-view-key="discussions"]) .topbar-actions .assistant-launch { display:none; } }

@@ -4,7 +4,7 @@ import { useStore } from '../hooks/useStore';
 import { useWork } from '../lib/work';
 import { passesLabelFilter } from '../lib/labels';
 import { stageOf } from '../../shared/workflow.mjs';
-import { compareDiscussions, discussionTabKey, discussionTime, discussionWorkspaceKey, keptDiscussionsKey, parseKeptDiscussions, type DiscussionSession } from '../lib/discussions';
+import { compareDiscussions, discussionTabKey, discussionTime, discussionWorkspaceKey, isHiddenByDefault, keptDiscussionsKey, lookLabel, parseKeptDiscussions, waiting, type DiscussionSession } from '../lib/discussions';
 import './DiscussionsView.css';
 
 const stateLabel = { working: 'Working', idle: 'Idle', blocked: 'Blocked', offline: 'Offline', unknown: 'Status unknown' };
@@ -33,6 +33,7 @@ export default function DiscussionsView({ active, query, onQueryChange, labelFil
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [failed, setFailed] = useState(false);
+  const [showHidden, setShowHidden] = useState(false);
   const initialSelection = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const expandRefs = useRef(new Map<string, HTMLButtonElement>());
@@ -40,13 +41,15 @@ export default function DiscussionsView({ active, query, onQueryChange, labelFil
   const activeRef = useRef(active);
   activeRef.current = active;
 
-  const sessions = useMemo<DiscussionSession[]>(() => {
+  const allSessions = useMemo<DiscussionSession[]>(() => {
     const cards = new Map(store.cards.filter(card => !card.archivedAt && !card.draft).map(card => [card.id, card]));
     return work.sessions.flatMap(session => {
       const card = cards.get(session.cardId);
       return card ? [{ ...session, title: card.title || session.title, stage: stageOf(card, store.labels)?.name || '' }] : [];
     });
   }, [work.sessions, store.cards, store.labels]);
+  const hiddenCount = allSessions.filter(isHiddenByDefault).length;
+  const sessions = useMemo(() => showHidden ? allSessions : allSessions.filter(session => !isHiddenByDefault(session)), [allSessions, showHidden]);
   const inSource = (session: DiscussionSession) => source === 'all' || source === 'kept' && kept.has(session.cardId)
     || source === `w:${discussionWorkspaceKey(session)}` || source === `t:${discussionTabKey(session)}`;
   const matches = (session: DiscussionSession) => [session.title, session.agent, session.workspace, session.tab, session.latestRequest, session.summary]
@@ -55,7 +58,7 @@ export default function DiscussionsView({ active, query, onQueryChange, labelFil
   const filtered = sessions.filter(session => inSource(session) && matches(session)
     && passesLabelFilter(cardsById.get(session.cardId)!, labelFilter)
     && (!queue || queue.includes(session.cardId))
-    && (queue?.includes(session.cardId) || work.filter === 'all' || (work.filter === 'unread' ? session.unread > 0 : session.needsYou)));
+    && (queue?.includes(session.cardId) || work.filter === 'all' || (work.filter === 'unread' ? session.unread > 0 : waiting(session))));
   const queueOrder = new Map(queue?.map((id, index) => [id, index]));
   const visible = filtered.sort(queue ? (a, b) => queueOrder.get(a.cardId)! - queueOrder.get(b.cardId)! : compareDiscussions);
   const unread = visible.filter(session => session.unread > 0).length;
@@ -115,6 +118,16 @@ export default function DiscussionsView({ active, query, onQueryChange, labelFil
     button?.scrollIntoView({ block: 'nearest' });
     if (focus) button?.focus({ preventScroll: true });
   });
+  const markLooked = async (session: DiscussionSession) => {
+    if (busy) return;
+    setBusy(session.cardId); setNotice(''); setFailed(false);
+    try {
+      await work.markLooked([session.cardId]);
+      setNotice('Marked seen. Board stage unchanged.');
+      reveal(session.cardId, true);
+    } catch (cause) { setFailed(true); setNotice((cause as Error).message || 'Could not mark it seen. Try again.'); }
+    finally { setBusy(null); }
+  };
   const markRead = async (session: DiscussionSession) => {
     if (busy) return;
     setBusy(session.cardId); setNotice(''); setFailed(false);
@@ -176,17 +189,17 @@ export default function DiscussionsView({ active, query, onQueryChange, labelFil
                   <span className="discussion-row-context"><span>{session.workspace} / {session.tab}</span><span>{session.agent} <span className="discussion-session-id">· {session.cardId.slice(-6)}</span></span></span>
                   <span className="discussion-row-title">{session.title || 'Untitled discussion'}</span><span className="discussion-row-summary">{session.summary || (session.transcriptAvailable ? 'No captured reply yet.' : 'No captured conversation available.')}</span>
                 </button><button type="button" className={`discussion-keep${isKept ? ' is-kept' : ''}`} aria-pressed={isKept} aria-label={`${isKept ? 'Remove from kept close' : 'Keep close'}: ${identity}`} title={isKept ? 'Remove from kept close' : 'Keep close'} onClick={() => toggleKept(session.cardId)}><Bookmark /></button></div>
-                <div className="discussion-row-meta"><span className="discussion-reply-state">{session.unread > 0 && <i aria-hidden="true" />}{session.unread > 0 ? `${session.unread} unread ${session.unread === 1 ? 'reply' : 'replies'}` : 'Read'}</span>{session.needsYou && <span className="discussion-attention">Needs your attention</span>}<time dateTime={discussionTime(session)}>{formatTime(discussionTime(session))}</time><span>{stateLabel[session.state] || 'Status unknown'}</span>{session.stage && <span className="discussion-stage">{session.stage}</span>}</div>
+                <div className="discussion-row-meta"><span className="discussion-reply-state">{session.unread > 0 && <i aria-hidden="true" />}{session.unread > 0 ? `${session.unread} unread ${session.unread === 1 ? 'reply' : 'replies'}` : 'Read'}</span>{session.needsLook ? <span className="discussion-attention discussion-look">{lookLabel(session)}</span> : session.needsYou && <span className="discussion-attention">Needs your attention</span>}<time dateTime={discussionTime(session)}>{formatTime(discussionTime(session))}</time><span>{stateLabel[session.state] || 'Status unknown'}</span>{session.stage && <span className="discussion-stage">{session.stage}</span>}</div>
                 <section className="discussion-excerpt" id={`discussion-excerpt-${session.cardId}`} hidden={!open} aria-label="Latest captured messages">
                   <div className="discussion-message discussion-request"><h3>Your latest request</h3><p>{session.latestRequest || 'No request captured.'}</p></div><div className="discussion-message discussion-reply"><h3>Latest captured reply</h3><p>{session.summary || 'No reply captured.'}</p></div>
-                  <div className="discussion-row-actions"><button type="button" className="discussion-conversation" onClick={() => onOpenCard(session.cardId)}>Read conversation <Arrow /></button>{session.unread > 0 ? <button type="button" className="discussion-mark" disabled={busy !== null} onClick={() => void markRead(session)}>{busy === session.cardId ? 'Marking read…' : session.unread === 1 ? 'Mark reply read' : `Mark all ${session.unread} replies read`}</button> : <span className="discussion-read-confirmation">No unread replies</span>}{queue && <button type="button" className="discussion-next" disabled={!visible.some(item => item.cardId !== session.cardId && item.unread > 0)} onClick={() => nextUnread(session.cardId)}>Next unread <Arrow /></button>}</div>
+                  <div className="discussion-row-actions"><button type="button" className="discussion-conversation" onClick={() => onOpenCard(session.cardId)}>Read conversation <Arrow /></button>{session.needsLook && <button type="button" className="discussion-mark discussion-mark-seen" disabled={busy !== null} onClick={() => void markLooked(session)}>{busy === session.cardId ? 'Marking seen…' : 'Mark seen'}</button>}{session.unread > 0 ? <button type="button" className="discussion-mark" disabled={busy !== null} onClick={() => void markRead(session)}>{busy === session.cardId ? 'Marking read…' : session.unread === 1 ? 'Mark reply read' : `Mark all ${session.unread} replies read`}</button> : <span className="discussion-read-confirmation">No unread replies</span>}{queue && <button type="button" className="discussion-next" disabled={!visible.some(item => item.cardId !== session.cardId && item.unread > 0)} onClick={() => nextUnread(session.cardId)}>Next unread <Arrow /></button>}</div>
                 </section>
               </article>;
             })}
             {!visible.length && <div className="discussion-empty"><h3>{work.loading ? 'Loading discussions…' : query ? 'No matching discussions' : source === 'kept' ? 'Keep a few discussions close' : queue ? 'No discussions left in this reading queue' : 'No discussions here'}</h3><p>{source === 'kept' ? 'Use the bookmark beside a discussion to give yourself a short list to return to.' : 'Choose another source or clear the filters to continue.'}</p>{!work.loading && <button type="button" onClick={() => { onQueryChange(''); onLabelFilterChange([]); work.setFilter('all'); chooseSource('all'); }}>Show all discussions</button>}</div>}
           </div>
         </div>
-        <footer className="discussion-bottom"><span>{visible.length} {visible.length === 1 ? 'discussion' : 'discussions'}{queue ? ` · ${unread} with unread replies` : ''}</span><span>{queue ? 'Reading does not change your Board stage' : 'Saved conversations stay available when Herdr is offline'}</span></footer>
+        <footer className="discussion-bottom"><span>{visible.length} {visible.length === 1 ? 'discussion' : 'discussions'}{queue ? ` · ${unread} with unread replies` : ''}</span>{hiddenCount > 0 || showHidden ? <button type="button" className="discussion-show-hidden" aria-pressed={showHidden} onClick={() => setShowHidden(value => !value)}>{showHidden ? 'Hide empty sessions' : `Show ${hiddenCount} empty ${hiddenCount === 1 ? 'session' : 'sessions'}`}</button> : <span>{queue ? 'Reading does not change your Board stage' : 'Saved conversations stay available when Herdr is offline'}</span>}</footer>
       </section>
     </div>
   </section>;

@@ -22,10 +22,10 @@ export default function WorkToolbar() {
   if (!work.roomWork) return null;
 
   const sessions = visibleWorkSessions(work.sessions, store.cards);
-  const shown = sessions.filter((session) => work.filter === 'all' || (work.filter === 'needs-you' ? session.needsYou : session.unread > 0));
+  const shown = sessions.filter((session) => work.filter === 'all' || (work.filter === 'needs-you' ? session.needsYou || !!session.needsLook : session.unread > 0));
   const counts = {
     all: sessions.length,
-    'needs-you': sessions.filter((session) => session.needsYou).length,
+    'needs-you': sessions.filter((session) => session.needsYou || session.needsLook).length,
     unread: sessions.filter((session) => session.unread > 0).length,
   };
   const selectable = shown.filter(canAskSession);

@@ -30,6 +30,12 @@ export interface WorkSession {
   lastReplyAt?: string;
   lastCheckRequestedAt?: string;
   needsYou: boolean;
+  /** A turn ended and has not been marked seen. */
+  needsLook?: boolean;
+  lookKind?: 'question' | 'result' | 'blocked';
+  turnEndedAt?: string;
+  empty?: boolean;
+  lastActivityAt?: string;
   unread: number;
   latestSeq: number;
   updatedAt: string;
@@ -65,6 +71,7 @@ interface WorkContextValue extends WorkResponse {
   conversation(cardId: string, force?: boolean): Promise<WorkConversation>;
   cachedConversation(cardId: string): WorkConversation | undefined;
   markSeen(cardId: string, through: number): Promise<void>;
+  markLooked(cardIds: string[]): Promise<void>;
   ask(cardId: string, message: string, requestId: string): Promise<void>;
   openInHerdr(cardId: string, requestId: string, mode: WorkOpenMode): Promise<void>;
   cancel(requestId: string): Promise<void>;
@@ -164,6 +171,10 @@ export function WorkProvider({ children, following = false }: { children: ReactN
     await request('/kanban/work/seen', { id: cardId, through });
     await Promise.all([refresh(), conversation(cardId, true)]);
   }, [conversation, refresh]);
+  const markLooked = useCallback(async (cardIds: string[]) => {
+    await request('/kanban/work/looked', { ids: cardIds });
+    await Promise.all([refresh(), ...cardIds.filter((cardId) => conversationsRef.current[cardId]).map((cardId) => conversation(cardId, true))]);
+  }, [conversation, refresh]);
   const ask = useCallback(async (cardId: string, message: string, id: string) => {
     await request('/kanban/work/ask', { id: cardId, requestId: id, message });
     await Promise.all([refresh(), conversation(cardId, true)]);
@@ -184,13 +195,13 @@ export function WorkProvider({ children, following = false }: { children: ReactN
   const passesFilter = useCallback((cardId: string) => {
     if (!roomWork || filter === 'all') return true;
     const session = data.sessions.find((item) => item.cardId === cardId);
-    return filter === 'needs-you' ? !!session?.needsYou : !!session?.unread;
+    return filter === 'needs-you' ? !!(session?.needsYou || session?.needsLook) : !!session?.unread;
   }, [data.sessions, filter, roomWork]);
 
   const value = useMemo<WorkContextValue>(() => ({
     ...data, roomWork, filter, setFilter, loading, error, refresh, conversation, cachedConversation,
-    markSeen, ask, openInHerdr, cancel, check, passesFilter,
-  }), [data, roomWork, filter, loading, error, refresh, conversation, cachedConversation, markSeen, ask, openInHerdr, cancel, check, passesFilter]);
+    markSeen, markLooked, ask, openInHerdr, cancel, check, passesFilter,
+  }), [data, roomWork, filter, loading, error, refresh, conversation, cachedConversation, markSeen, markLooked, ask, openInHerdr, cancel, check, passesFilter]);
   return <WorkContext.Provider value={value}>{children}</WorkContext.Provider>;
 }
 
@@ -198,6 +209,6 @@ export function useWork(): WorkContextValue {
   return useContext(WorkContext) ?? {
     ...EMPTY, roomWork: false, filter: 'all', setFilter: () => {}, loading: false, error: '',
     refresh: async () => {}, conversation: async () => { throw new Error('Work is unavailable.'); }, cachedConversation: () => undefined,
-    markSeen: async () => {}, ask: async () => {}, openInHerdr: async () => {}, cancel: async () => {}, check: async () => 0, passesFilter: () => true,
+    markSeen: async () => {}, markLooked: async () => {}, ask: async () => {}, openInHerdr: async () => {}, cancel: async () => {}, check: async () => 0, passesFilter: () => true,
   };
 }

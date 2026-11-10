@@ -128,6 +128,24 @@ function sameEventContent(left, right) {
 function fingerprintMatchesEvent(fingerprint, event) {
 	return fingerprint === eventFingerprint(event) || fingerprint === eventFingerprint(event, false);
 }
+// Context-continuation summaries and local command output are not requests.
+const SYNTHETIC_USER = /^\s*(?:This session is being continued from a previous conversation|<local-command-(?:stdout|stderr|caveat)>|<command-(?:name|message|args)>|<task-notification>|<system-reminder>)/;
+function isRequest(event) { return event.kind === 'user' && !SYNTHETIC_USER.test(event.text || ''); }
+const LOOK_RECENT_MS = 15 * 60_000;
+function lastLine(text) { return String(text || '').trim().split('\n').filter((line) => line.trim()).at(-1) || ''; }
+function lookKind(card) {
+	if (card.state === 'blocked') return 'blocked';
+	const reply = card.latestReplyMarker && compareTimeline(card.latestReplyMarker, card.latestUserMarker) > 0 ? card.latestReplyMarker.text : '';
+	return /\?["'”’)*_`\s]*$/.test(lastLine(reply)) ? 'question' : 'result';
+}
+function needsLook(card) {
+	return card.state !== 'working' && Boolean(card.turnEndedAt)
+		&& (!card.lookSeenAt || Date.parse(card.turnEndedAt) > Date.parse(card.lookSeenAt));
+}
+function lastActivityAt(card) {
+	return [card.latestReplyMarker?.at, card.latestUserMarker?.at, card.turnEndedAt, card.createdAt]
+		.filter((value) => Number.isFinite(Date.parse(value))).sort((a, b) => Date.parse(b) - Date.parse(a))[0] || card.updatedAt;
+}
 function timelineRank(event) {
 	if (event.kind === 'user') return 0;
 	if (event.kind === 'note') return 1;
@@ -147,7 +165,7 @@ function compareTimeline(left, right) {
 function latestMarker(left, right) { return compareTimeline(left, right) >= 0 ? left : right; }
 function applyTimelineMarker(card, event) {
 	const marker = timelineMarker(event);
-	if (event.kind === 'user') card.latestUserMarker = card.latestUserMarker?.id === event.id ? marker : latestMarker(card.latestUserMarker, marker);
+	if (isRequest(event)) card.latestUserMarker = card.latestUserMarker?.id === event.id ? marker : latestMarker(card.latestUserMarker, marker);
 	if (event.kind === 'reply' || event.kind === 'attention') card.latestReplyMarker = card.latestReplyMarker?.id === event.id ? marker : latestMarker(card.latestReplyMarker, marker);
 	card.latestRequest = card.latestUserMarker?.text ?? null;
 	card.summary = card.latestReplyMarker?.text.slice(0, 1_200) ?? null;
@@ -360,6 +378,13 @@ function sessionView(store, card, at = store.updatedAt) {
 		...(card.lastReplyAt ? { lastReplyAt: card.lastReplyAt } : {}),
 		...(card.lastCheckRequestedAt ? { lastCheckRequestedAt: card.lastCheckRequestedAt } : {}),
 		needsYou,
+		needsLook: needsLook(card),
+		...(needsLook(card) ? { lookKind: lookKind(card) } : {}),
+		...(card.turnEndedAt ? { turnEndedAt: card.turnEndedAt } : {}),
+		...(card.autoArchivedAt ? { autoArchivedAt: card.autoArchivedAt } : {}),
+		empty: !card.latestUserMarker && !card.latestReplyMarker,
+		lastActivityAt: lastActivityAt(card),
+		createdAt: card.createdAt,
 		unread: card.unreadSeqs.length,
 		latestSeq: card.latestSeq,
 		updatedAt: card.updatedAt,
@@ -394,9 +419,10 @@ function normalizeLoaded(data) {
 		card.resumeEnabled ??= false;
 		card.resumeDisabledReason ??= null;
 		card.events ||= [];
-		card.latestUserMarker ??= card.events.filter((event) => event.kind === 'user').map(timelineMarker).reduce(latestMarker, null);
+		if (card.latestUserMarker && SYNTHETIC_USER.test(card.latestUserMarker.text || '')) { card.latestUserMarker = null; card.latestRequest = null; }
+		card.latestUserMarker ??= card.events.filter(isRequest).map(timelineMarker).reduce(latestMarker, null);
 		card.latestReplyMarker ??= card.events.filter((event) => event.kind === 'reply' || event.kind === 'attention').map(timelineMarker).reduce(latestMarker, null);
-		if (!card.latestUserMarker && card.latestRequest) card.latestUserMarker = { at: card.updatedAt, tie: '0:legacy-user', id: '', seq: card.latestUserSeq || 0, text: card.latestRequest, kind: 'user', needsYou: false };
+		if (!card.latestUserMarker && card.latestRequest && !SYNTHETIC_USER.test(card.latestRequest)) card.latestUserMarker = { at: card.updatedAt, tie: '0:legacy-user', id: '', seq: card.latestUserSeq || 0, text: card.latestRequest, kind: 'user', needsYou: false };
 		if (!card.latestReplyMarker && card.summary) card.latestReplyMarker = { at: card.lastReplyAt || card.updatedAt, tie: '2:legacy-reply', id: '', seq: card.latestReplySeq || 0, text: card.summary, kind: 'reply', needsYou: (card.latestAttentionSeq || 0) > Math.max(card.latestUserSeq || 0, card.attentionResolvedSeq || 0) };
 		card.latestReplySeq ??= card.latestReplyMarker?.seq || 0;
 		card.latestUserSeq ??= card.latestUserMarker?.seq || 0;
@@ -404,6 +430,15 @@ function normalizeLoaded(data) {
 		card.summary = card.latestReplyMarker?.text.slice(0, 1_200) ?? card.summary ?? null;
 		card.lastReplyAt = card.latestReplyMarker?.at ?? card.lastReplyAt ?? null;
 		card.eventAliases ||= {};
+		// First load with look tracking: only live sessions whose reply is still unanswered start lit.
+		if (card.turnEndedAt === undefined) {
+			const live = card.connected && card.state !== 'offline' && card.state !== 'working';
+			card.turnEndedAt = live && card.latestReplyMarker && compareTimeline(card.latestReplyMarker, card.latestUserMarker) > 0 ? card.latestReplyMarker.at : null;
+			card.lookSeenAt = null;
+		}
+		card.lookSeenAt ??= null;
+		card.autoArchivedAt ??= null;
+		card.archiveHoldUntil ??= null;
 	}
 	for (const command of Object.values(data.commands)) {
 		if (command.kind !== 'open' || command.mode) continue;
@@ -566,6 +601,9 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 		target.summary = target.latestReplyMarker?.text.slice(0, 1_200) ?? null;
 		target.lastReplyAt = target.latestReplyMarker?.at ?? null;
 		target.eventBaselineCaptured ||= duplicate.eventBaselineCaptured;
+		const later = (a, b) => !a ? b ?? null : !b ? a : Date.parse(a) >= Date.parse(b) ? a : b;
+		target.turnEndedAt = later(target.turnEndedAt, duplicate.turnEndedAt);
+		target.lookSeenAt = later(target.lookSeenAt, duplicate.lookSeenAt);
 	}
 
 	function mergeCardInto(target, duplicate, nextCards, at) {
@@ -802,6 +840,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 							latestRequest: null, summary: null, lastReplyAt: null, latestUserMarker: null, latestReplyMarker: null,
 							eventBaselineCaptured: session.transcriptAvailable,
 							readThrough: 0, unreadSeqs: [], events: [], eventFingerprints: {}, eventAliases: {},
+							turnEndedAt: null, lookSeenAt: null, autoArchivedAt: null, archiveHoldUntil: null,
 						};
 						nextCards[card.cardId] = card;
 					} else if (card.bridgeId !== bridgeId) {
@@ -832,6 +871,7 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 					if (promoted || session.reconnectFromSourceId) card.sourceId = session.sourceId;
 					safeSet(data.sourceOwners, session.sourceId, { bridgeId, cardId: card.cardId });
 					seenCards.add(card.cardId);
+					if (previous?.state === 'working' && ['idle', 'blocked'].includes(session.state)) card.turnEndedAt = at;
 					if (!previous) {
 						activityEntry({ id: `session:${card.cardId}:${serverSession}`, at, type: 'session', card, toState: session.state }, `session:${card.cardId}:${serverSession}`);
 					} else if (previous.state !== session.state) {
@@ -905,6 +945,8 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 						else if (event.kind === 'reply' && stored.seq > card.latestAttentionSeq) card.attentionResolvedSeq = stored.seq;
 						applyTimelineMarker(card, stored);
 						if (!isBaseline && ['reply', 'attention'].includes(event.kind)) card.unreadSeqs.push(stored.seq);
+						if (!isBaseline && ['reply', 'attention'].includes(event.kind) && session.connected && ['idle', 'blocked'].includes(session.state)
+							&& Date.parse(at) - Date.parse(event.at) < LOOK_RECENT_MS && (!card.lookSeenAt || Date.parse(event.at) > Date.parse(card.lookSeenAt))) card.turnEndedAt = at;
 						additions.push({ cardId: card.cardId, event: publicEvent(stored) });
 						if (!isBaseline || baselineTail.has(event.id)) {
 							activityEntry({ id: event.id, at: event.at, type: 'transcript', card, kind: event.kind, needsYou: event.needsYou, text: event.text.slice(0, MAX_ACTIVITY_TEXT), links: clone(event.links) }, `work:${bridgeId}:${serverSession}:${card.cardId}:${event.id}`);
@@ -1069,6 +1111,42 @@ export function createWorkStore({ file, now = () => new Date() } = {}) {
 			card.unreadSeqs = card.unreadSeqs.filter((seq) => seq > card.readThrough);
 			persist();
 			return sessionView(data, card, clock());
+		},
+
+		// Mark seen: clears the look state and the unread replies of each session.
+		looked({ ids }) {
+			const list = boundedArray(ids, 'ids', 200).map((id) => getCard(id));
+			const at = clock();
+			for (const card of list) {
+				card.lookSeenAt = at;
+				card.readThrough = Math.max(card.readThrough, card.latestSeq);
+				card.unreadSeqs = [];
+			}
+			persist();
+			return { sessions: list.map((card) => sessionView(data, card, at)) };
+		},
+
+		// Sessions quiet for `days` with nothing waiting; the caller checks the board card before archiving.
+		archiveCandidates({ days = 7 } = {}) {
+			const at = clock();
+			const cutoff = Date.parse(at) - days * 86_400_000;
+			return Object.values(data.cards).filter((card) => !own(data.mergedCards, card.cardId)
+				&& card.state !== 'working' && card.state !== 'blocked' && !needsLook(card)
+				&& !(card.archiveHoldUntil && Date.parse(card.archiveHoldUntil) > Date.parse(at))
+				&& Date.parse(lastActivityAt(card)) < cutoff).map((card) => ({ cardId: card.cardId, autoArchivedAt: card.autoArchivedAt }));
+		},
+
+		setAutoArchive(changes) {
+			const at = clock();
+			let changed = false;
+			for (const { cardId, archived, holdDays } of changes) {
+				const card = cardById(cardId);
+				if (!card) continue;
+				card.autoArchivedAt = archived ? at : null;
+				card.archiveHoldUntil = holdDays ? new Date(Date.parse(at) + holdDays * 86_400_000).toISOString() : card.archiveHoldUntil;
+				changed = true;
+			}
+			if (changed) persist();
 		},
 
 		ask({ id, requestId, message }) {
