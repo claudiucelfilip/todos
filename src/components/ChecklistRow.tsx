@@ -1,5 +1,6 @@
 // Checklist rows support inline editing, touch gestures, and linked notes.
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { flushSync } from 'react-dom';
 import ChecklistItemMenu from './ChecklistItemMenu';
 import { useDropdownPresence } from '../hooks/useDropdownPresence';
 import type { CardItem } from '../lib/types';
@@ -24,8 +25,11 @@ interface Props {
   onSplit(before: string, after: string): void;
   onDelete(): void;
   onPromote(): void;
-  editOnMount?: boolean; // the half an Enter just split off: opens in the editor, caret at the start
+  /** Opens the editor with the caret there: 'start' for the half an Enter split off, 'end' after the item below was removed. */
+  editRequest?: 'start' | 'end';
   onEditStarted?(): void;
+  /** Backspace in an emptied item: the parent moves the caret to a neighbour before the row goes. */
+  onRemoveEmpty?(): void;
   onDragStart(wrap: HTMLElement, x: number, y: number, release: () => void): void;
   onNudge(dir: -1 | 1): void;
   /** v6 §5: the row IS a card. Its text opens it (no inline edit); the box finishes it. */
@@ -36,13 +40,14 @@ const LONG_PRESS = 350;
 const MOVE_PX = 6; // mouse drag threshold, and the touch move that turns a hold into a drag
 const SCROLL_PX = 8; // touch movement before the hold: a scroll or a swipe
 
-export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle, onEdit, onSplit, onDelete, onPromote, editOnMount, onEditStarted, onDragStart, onNudge, linked }: Props) {
+export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle, onEdit, onSplit, onDelete, onPromote, editRequest, onEditStarted, onRemoveEmpty, onDragStart, onNudge, linked }: Props) {
   const [active, setActive] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
   const actionsPresence = useDropdownPresence(actionsOpen);
   const actionsButton = useRef<HTMLButtonElement>(null);
-  const [editing, setEditing] = useState(!!editOnMount);
-  const caretAtStart = useRef(!!editOnMount);
+  const [editing, setEditing] = useState(!!editRequest);
+  const caret = useRef<'start' | 'end' | null>(editRequest ?? null);
+  const discard = useRef(false); // the row is being removed from its editor: its blur must not save
   const [draft, setDraft] = useState(item.text);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const typed = useRef(false); // only a draft the user changed is saved (a remote edit meanwhile stays)
@@ -60,10 +65,14 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
     if (editing) setDraft(item.text);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editing]);
-  useEffect(() => {
-    if (editOnMount) onEditStarted?.();
+  // Layout effect: the editor must take focus inside the keystroke that asked for it.
+  useLayoutEffect(() => {
+    if (!editRequest) return;
+    caret.current = editRequest;
+    setEditing(true);
+    onEditStarted?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [editRequest]);
   useEffect(() => () => {
     const p = press.current;
     if (p?.timer) clearTimeout(p.timer);
@@ -71,6 +80,7 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
   }, []);
 
   const save = () => {
+    if (discard.current) return;
     setEditing(false);
     if (typed.current && draft.trim() !== item.text) onEdit(draft);
     typed.current = false;
@@ -308,11 +318,13 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
                 autoFocus
                 onFocus={(e) => {
                   if (links.prompting) return;
-                  if (caretAtStart.current) {
-                    caretAtStart.current = false;
-                    e.currentTarget.setSelectionRange(0, 0);
+                  if (caret.current) {
+                    const at = caret.current === 'start' ? 0 : e.currentTarget.value.length;
+                    caret.current = null;
+                    e.currentTarget.setSelectionRange(at, at);
                   } else e.currentTarget.select();
                 }}
+                placeholder={itemCopy.emptyHint}
                 enterKeyHint="done"
                 onChange={(e) => {
                   typed.current = true;
@@ -340,6 +352,13 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
                       onSplit(before, after);
                     } else save();
                   } else if (e.key === 'Escape') cancel();
+                  else if (e.key === 'Backspace' && draft === '' && !e.repeat && !e.nativeEvent.isComposing) {
+                    // A fresh press on an already empty item removes it; holding the key to clear the text never does.
+                    e.preventDefault();
+                    discard.current = true;
+                    flushSync(() => onRemoveEmpty?.()); // the caret moves first, so the keyboard stays up
+                    removeSmoothly();
+                  }
                 }}
                 maxLength={ITEM_MAX}
                 aria-label="Edit item"

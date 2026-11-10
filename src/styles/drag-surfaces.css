@@ -46,7 +46,8 @@
 :root .dt-row-ghost :is(.dt-row-text,.dt-row-actions,.ref-open) { color:var(--ink); }
 :root .dt-row-ghost .dt-row-text { font-size:15px; }
 :root .dt-row-ghost .dt-row-actions { height:28px; margin:-3px 0; }
-:root .dt-row-ghost .dt-row-handle { position:absolute; left:2px; top:8px; width:8px; margin:0; }
+:root .dt-row-ghost .dt-row-handle { position:absolute; left:2px; top:0; bottom:0; width:8px; margin:0; display:flex; align-items:center; line-height:1; }
+:root .dt-row-ghost .dt-row.ref .dt-row-handle { top:8px; bottom:auto; height:22px; }
 :root .dt-row-ghost .dt-box { border-color:var(--line-2); }
 :root .app .dt-row-slot { height:3px; border:0; border-radius:0; background:var(--studio-accent); margin:0; box-shadow:0 0 0 1px var(--editor-material); }
 @media (max-width:899px) {

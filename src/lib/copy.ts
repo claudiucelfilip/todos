@@ -164,6 +164,7 @@ export const linkCopy = {
 export const itemCopy = {
   handle: (text: string) => `Reorder ${text}`,
   moved: (text: string, pos: number, total: number) => `${text}, moved to ${pos} of ${total}`,
+  emptyHint: 'Press ⌫ again to remove', // shown in an item whose text was just cleared
 };
 
 /** Phone swipe actions (added with swipe). */

@@ -564,7 +564,8 @@ export default function CardDetailPanel({
   const addItems = !ro && (
     <AddItemsField cardId={card.id} hasItems={total > 0} phone={phone} autoFocus={false} />
   );
-  const [editItemId, setEditItemId] = useState<string | null>(null); // the item an Enter just split off
+  // The item to open in its editor: the half an Enter split off, or the neighbour of an item Backspace removed.
+  const [editItem, setEditItem] = useState<{ id: string; caret: 'start' | 'end' } | null>(null);
   // A ref row shows the linked card as it is now; the stored text only if it is gone.
   const linkedOf = (id: string, fallback: string) => {
     const c = store.cards.find((x) => x.id === id);
@@ -601,10 +602,20 @@ export default function CardDetailPanel({
           onEdit={(text) => store.editItem(card.id, it.id, text)}
           onSplit={(before, after) => {
             const id = store.splitItem(card.id, it.id, before, after);
-            if (id) setEditItemId(id);
+            if (id) setEditItem({ id, caret: 'start' });
           }}
-          editOnMount={editItemId === it.id}
-          onEditStarted={() => setEditItemId(null)}
+          editRequest={editItem?.id === it.id ? editItem.caret : undefined}
+          onEditStarted={() => setEditItem(null)}
+          onRemoveEmpty={() => {
+            // The caret stays where the row was: end of the item above, else start of the one below, else the add field.
+            const rows = shownRows.filter((r) => !r.leaving).map((r) => r.item);
+            const at = rows.findIndex((r) => r.id === it.id);
+            const above = rows.slice(0, at).reverse().find((r) => !r.ref);
+            const below = rows.slice(at + 1).find((r) => !r.ref);
+            if (above) setEditItem({ id: above.id, caret: 'end' });
+            else if (below) setEditItem({ id: below.id, caret: 'start' });
+            else rowsRef.current?.querySelector<HTMLTextAreaElement>('.dt-add-input')?.focus();
+          }}
           onDelete={() => store.deleteItem(card.id, it.id)}
           onPromote={() => {
             actions.promoteItem(card.id, it.id);
