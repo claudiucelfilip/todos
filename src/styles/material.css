@@ -455,6 +455,7 @@
 .dt-menu.dt-menu-float {
   position: fixed;
   left: auto;
+  right: auto; /* with the inline left, .dt-menu's right:0 stretched it across the screen */
   z-index: 160;
 }
 .phone-more-menu {
