@@ -95,6 +95,7 @@ check('a page titled only with the site name uses og:title', [
 {
   const t0 = Date.now();
   titleOf('<meta property="og:title" content="' + '1 a · '.repeat(50000) + '"><title>x</title>' + '<meta '.repeat(200000) + '<title '.repeat(200000), 'x.com');
+  titleOf('<meta '.repeat(200000) + '>', 'x.com');
   check('a hostile page cannot stall the title parser', Date.now() - t0 < 1000, true);
 }
 check('private addresses are refused for shared links', [privateAddress('10.1.1.1'), privateAddress('127.0.0.1'), privateAddress('169.254.1.1'), privateAddress('::1'), privateAddress('::ffff:192.168.1.1'), privateAddress('8.8.8.8'), privateAddress('2a00:1450::1'), privateAddress('::ffff:7f00:1'), privateAddress('::ffff:808:808')], [true, true, true, true, true, false, false, true, false]);

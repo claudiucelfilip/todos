@@ -78,8 +78,8 @@ function get(target, { timeout, allowLocal }) {
 const clean = (s) => decode(s).replace(/\s+/g, ' ').trim();
 // Linear scan, no backtracking regex over the page: it is attacker-controlled.
 const meta = (html, prop) => {
-  for (let at = html.indexOf('<meta'); at !== -1; at = html.indexOf('<meta', at + 5)) {
-    const end = html.indexOf('>', at);
+  for (let at = html.indexOf('<meta'), end; at !== -1; at = html.indexOf('<meta', end)) {
+    end = html.indexOf('>', at); // the next search starts here, so each character is scanned once
     if (end === -1) return '';
     const tag = html.slice(at, Math.min(end, at + 4096));
     if (!tag.toLowerCase().includes(`property="${prop}"`) && !tag.toLowerCase().includes(`property='${prop}'`)) continue;
