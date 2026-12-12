@@ -76,18 +76,35 @@ function get(target, { timeout, allowLocal }) {
 }
 
 const clean = (s) => decode(s).replace(/\s+/g, ' ').trim();
+// Linear scan, no backtracking regex over the page: it is attacker-controlled.
 const meta = (html, prop) => {
-  const tag = new RegExp(`<meta\\b[^>]*\\bproperty=["']${prop}["'][^>]*>`, 'i').exec(html)?.[0] ?? '';
-  const m = /\bcontent=(?:"([^"]*)"|'([^']*)')/i.exec(tag);
-  return m ? clean(m[1] ?? m[2]) : '';
+  for (let at = html.indexOf('<meta'); at !== -1; at = html.indexOf('<meta', at + 5)) {
+    const end = html.indexOf('>', at);
+    if (end === -1) return '';
+    const tag = html.slice(at, Math.min(end, at + 4096));
+    if (!tag.toLowerCase().includes(`property="${prop}"`) && !tag.toLowerCase().includes(`property='${prop}'`)) continue;
+    const m = /\bcontent=(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+    return m ? clean(m[1] ?? m[2]) : '';
+  }
+  return '';
+};
+// Facebook prefixes og:title with counts: "809 K views · 15 K reactions | ".
+const dropCounts = (s) => {
+  const cut = s.indexOf('|');
+  const head = s.slice(0, cut);
+  return cut > 0 && head.includes('·') && /\d/.test(head) && /^[\p{L}\p{N}\s.,·]+$/u.test(head) ? s.slice(cut + 1).trim() : s;
 };
 
 /** <title>, or og:title when <title> is only the site's name (Facebook, Instagram, ...). */
 export function titleOf(html, host = '') {
-  const title = clean(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? '');
+  const lower = html.toLowerCase();
+  const open = lower.search(/<title[\s>]/);
+  const start = open === -1 ? -1 : lower.indexOf('>', open) + 1;
+  const close = start > 0 ? lower.indexOf('</title>', start) : -1;
+  const title = close === -1 ? '' : clean(html.slice(start, close));
   const brand = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
   const site = brand(meta(html, 'og:site_name')) || brand(host.split('.').slice(-2)[0] ?? '');
-  const og = meta(html, 'og:title').replace(/^(?:[^|·]*\d[^|·]*·\s*)+[^|·]*\d[^|·]*\|\s*/, ''); // drop Facebook's "809 K views · 15 K reactions | "
+  const og = dropCounts(meta(html, 'og:title'));
   return (og && (!title || brand(title) === site) ? og : title).slice(0, 200);
 }
 

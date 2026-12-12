@@ -92,6 +92,11 @@ check('a page titled only with the site name uses og:title', [
   titleOf('<title>Real headline</title><meta content=\'Other\' property="og:title">', 'news.example.com'),
   titleOf('<title>Example</title><meta property="og:title" content="The article">', 'www.example.com'),
 ], ['Fix a window screen | nea Lumi', 'Real headline', 'The article']);
+{
+  const t0 = Date.now();
+  titleOf('<meta property="og:title" content="' + '1 a · '.repeat(50000) + '"><title>x</title>' + '<meta '.repeat(200000) + '<title '.repeat(200000), 'x.com');
+  check('a hostile page cannot stall the title parser', Date.now() - t0 < 1000, true);
+}
 check('private addresses are refused for shared links', [privateAddress('10.1.1.1'), privateAddress('127.0.0.1'), privateAddress('169.254.1.1'), privateAddress('::1'), privateAddress('::ffff:192.168.1.1'), privateAddress('8.8.8.8'), privateAddress('2a00:1450::1'), privateAddress('::ffff:7f00:1'), privateAddress('::ffff:808:808')], [true, true, true, true, true, false, false, true, false]);
 {
   const drip = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.write('<html><head>'); setInterval(() => res.write(' '), 200).unref(); });
