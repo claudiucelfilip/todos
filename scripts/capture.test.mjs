@@ -12,7 +12,7 @@ import { sameWords, createDictationSplitter } from '../shared/split.mjs';
 import { extractWhen } from '../shared/when.mjs';
 import { shortcutXml, SHORTCUTS, signingAvailable } from '../shared/shortcut-file.mjs';
 import { validateIntent, understand } from '../shared/intent.mjs';
-import { privateAddress, pageTitle } from '../shared/page-title.mjs';
+import { privateAddress, pageTitle, titleOf } from '../shared/page-title.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'todos-capture-'));
 let server;
@@ -87,6 +87,11 @@ modelAnswer = (text) => {
   if (request === 'make a checklist called trip') return JSON.stringify({ action: 'create', card: null, title: 'trip', items: [], needsItems: true });
   return JSON.stringify({ action: 'create', card: null, title: request, items: [] });
 };
+check('a page titled only with the site name uses og:title', [
+  titleOf('<meta property="og:title" content="809&#xa0;K views &#xb7; 15&#xa0;K reactions | Fix a window screen | nea Lumi"><title>Facebook</title>', 'www.facebook.com'),
+  titleOf('<title>Real headline</title><meta content=\'Other\' property="og:title">', 'news.example.com'),
+  titleOf('<title>Example</title><meta property="og:title" content="The article">', 'www.example.com'),
+], ['Fix a window screen | nea Lumi', 'Real headline', 'The article']);
 check('private addresses are refused for shared links', [privateAddress('10.1.1.1'), privateAddress('127.0.0.1'), privateAddress('169.254.1.1'), privateAddress('::1'), privateAddress('::ffff:192.168.1.1'), privateAddress('8.8.8.8'), privateAddress('2a00:1450::1'), privateAddress('::ffff:7f00:1'), privateAddress('::ffff:808:808')], [true, true, true, true, true, false, false, true, false]);
 {
   const drip = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.write('<html><head>'); setInterval(() => res.write(' '), 200).unref(); });

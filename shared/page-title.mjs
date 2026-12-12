@@ -55,7 +55,7 @@ function get(target, { timeout, allowLocal }) {
       res.setEncoding('utf8');
       res.on('data', (chunk) => {
         html += chunk;
-        if (html.length >= MAX_BYTES || /<\/title>/i.test(html)) { res.destroy(); finish(); }
+        if (html.length >= MAX_BYTES || /<\/head>/i.test(html)) { res.destroy(); finish(); } // og:title can follow <title>
       });
       res.on('end', finish);
       res.on('error', finish);
@@ -75,6 +75,22 @@ function get(target, { timeout, allowLocal }) {
   });
 }
 
+const clean = (s) => decode(s).replace(/\s+/g, ' ').trim();
+const meta = (html, prop) => {
+  const tag = new RegExp(`<meta\\b[^>]*\\bproperty=["']${prop}["'][^>]*>`, 'i').exec(html)?.[0] ?? '';
+  const m = /\bcontent=(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+  return m ? clean(m[1] ?? m[2]) : '';
+};
+
+/** <title>, or og:title when <title> is only the site's name (Facebook, Instagram, ...). */
+export function titleOf(html, host = '') {
+  const title = clean(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? '');
+  const brand = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const site = brand(meta(html, 'og:site_name')) || brand(host.split('.').slice(-2)[0] ?? '');
+  const og = meta(html, 'og:title').replace(/^(?:[^|·]*\d[^|·]*·\s*)+[^|·]*\d[^|·]*\|\s*/, ''); // drop Facebook's "809 K views · 15 K reactions | "
+  return (og && (!title || brand(title) === site) ? og : title).slice(0, 200);
+}
+
 /** The page's title, or '' when it cannot be read safely. `allowLocal` is for tests only. */
 export async function pageTitle(url, { timeout = 6000, allowLocal = false } = {}) {
   try {
@@ -92,8 +108,7 @@ export async function pageTitle(url, { timeout = 6000, allowLocal = false } = {}
         continue;
       }
       if (res.status !== 200 || !/text\/html/.test(res.type)) return '';
-      const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(res.html);
-      return m ? decode(m[1]).replace(/\s+/g, ' ').trim().slice(0, 200) : '';
+      return titleOf(res.html, target.hostname);
     }
   } catch {
     /* a bad URL, a refused address, anything odd: no title */
