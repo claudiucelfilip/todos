@@ -29,6 +29,9 @@ interface Props {
   onRemoveEmpty?(): void;
   onDragStart(wrap: HTMLElement, x: number, y: number, release: () => void): void;
   onNudge(dir: -1 | 1): void;
+  selectMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?(): void;
   /** v6 §5: the row IS a card. Its text opens it (no inline edit); the box finishes it. */
   linked?: { title: string; tag: string; onOpen(): void };
 }
@@ -37,7 +40,7 @@ const LONG_PRESS = 350;
 const MOVE_PX = 6; // mouse drag threshold, and the touch move that turns a hold into a drag
 const SCROLL_PX = 8; // touch movement before the hold: a scroll or a swipe
 
-export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle, onEdit, onSplit, onDelete, editRequest, onEditStarted, onRemoveEmpty, onDragStart, onNudge, linked }: Props) {
+export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle, onEdit, onSplit, onDelete, editRequest, onEditStarted, onRemoveEmpty, onDragStart, onNudge, selectMode, selected, onToggleSelect, linked }: Props) {
   const [active, setActive] = useState(false);
   const [editing, setEditing] = useState(!!editRequest);
   const caret = useRef<'start' | 'end' | null>(editRequest ?? null);
@@ -96,7 +99,7 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
   const touchUI = useTouchUI();
   const touchRow = phone || touchUI;
   const swipe = useSwipeRow({
-    enabled: touchRow && !editing,
+    enabled: touchRow && !editing && !selectMode,
     left: true,
     right: false,
     confirmCommit: true,
@@ -130,7 +133,7 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
     lastPointer.current = e.pointerType;
     suppressClick.current = false; // a drag that ended off the row never got its click
     const t = e.target as HTMLElement;
-    if (editing || t.closest('a, .ref-open, .dt-row-del, .dt-row-edit, .link-prompt')) return;
+    if (selectMode || editing || t.closest('a, .ref-open, .dt-row-del, .dt-row-edit, .dt-row-select, .link-prompt')) return;
     const mode = dragMode(e.pointerType, e.button);
     if (mode === 'threshold') {
       mouse.current = { x: e.clientX, y: e.clientY };
@@ -210,6 +213,8 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
     enterIndex >= 0 ? 'enter' : '',
     linked ? 'ref' : '',
     active ? 'item-active' : '',
+    selectMode ? 'selecting' : '',
+    selectMode && selected ? 'selected' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -237,9 +242,9 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
       <div
         ref={swipe.row}
         className={cls}
-        role="checkbox"
-        aria-checked={item.done}
-        aria-label={plainText(item.text)}
+        role={selectMode ? undefined : 'checkbox'}
+        aria-checked={selectMode ? undefined : item.done}
+        aria-label={selectMode ? undefined : plainText(item.text)}
         tabIndex={0}
         data-testid={`item-${item.id}`}
         style={{
@@ -247,6 +252,10 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
           animationDelay: enterIndex >= 0 ? `${Math.min(enterIndex, 7) * 30}ms` : undefined,
         }}
         onClick={(e) => {
+          if (selectMode) {
+            if (!(e.target as HTMLElement).closest('.dt-row-select')) onToggleSelect?.();
+            return;
+          }
           // Touch and pen toggle on release (endPress); a mouse toggles on click.
           if (editing || lastPointer.current === 'touch' || lastPointer.current === 'pen') return;
           if (suppressClick.current) {
@@ -266,6 +275,13 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
         }}
         onKeyDown={(e) => {
           if (editing || e.target !== e.currentTarget) return;
+          if (selectMode) {
+            if (e.key === ' ' || e.key === 'Enter') {
+              e.preventDefault();
+              onToggleSelect?.();
+            }
+            return;
+          }
           if ((e.altKey || e.metaKey) && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
             e.preventDefault();
             e.stopPropagation();
@@ -287,9 +303,20 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
         onPointerUp={() => endPress(true)}
         onPointerCancel={() => endPress(false)}
       >
-        <span className="dt-row-handle" aria-label={itemCopy.handle(plainText(item.text))} data-testid={`item-${item.id}-handle`}>
-          ⋮⋮
-        </span>
+        {selectMode ? (
+          <input
+            type="checkbox"
+            className="dt-row-select"
+            checked={!!selected}
+            aria-label={`Select ${plainText(item.text)}`}
+            onChange={() => onToggleSelect?.()}
+            onClick={(e) => e.stopPropagation()}
+          />
+        ) : (
+          <span className="dt-row-handle" aria-label={itemCopy.handle(plainText(item.text))} data-testid={`item-${item.id}-handle`}>
+            ⋮⋮
+          </span>
+        )}
         <span className="dt-box" aria-hidden>
           <svg viewBox="0 0 16 16" width="16" height="16">
             <path className="dt-box-check" d="M3.5 8.5l3 3 6-6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />

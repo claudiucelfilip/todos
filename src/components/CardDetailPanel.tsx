@@ -27,7 +27,6 @@ import AddItemsField from './AddItemsField';
 import ChecklistRow from './ChecklistRow';
 import { CloseIcon, MoreIcon } from './Icons';
 import Roll from './Roll';
-import SelectionMenu, { type SelectionItem } from './SelectionMenu';
 import { instantMotion, staggerIndex, usePresence } from '../lib/presence';
 import CardMenu, { ChecklistMenu } from './CardMenu';
 import { AssistantSparkle } from './AssistantPanel';
@@ -390,13 +389,19 @@ export default function CardDetailPanel({
   const leavingCount = presentRows.filter((r) => r.leaving).length;
 
   const checked = card.items.filter((i) => i.done).length;
+  const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   useEffect(() => {
+    setSelectMode(false);
     setSelectedIds([]);
   }, [card.id]);
+  useEffect(() => {
+    if (card.items.length === 0) setSelectMode(false);
+  }, [card.items.length]);
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const selectedItems = useMemo(() => card.items.filter((i) => selectedIdSet.has(i.id)), [card.items, selectedIdSet]);
   const selectedPromotable = useMemo(() => selectedItems.filter((i) => !i.ref), [selectedItems]);
+  const allSelected = card.items.length > 0 && selectedItems.length === card.items.length;
   const [listMenuOpen, setListMenuOpen] = useState(false);
   const listMenuPresence = useDropdownPresence(listMenuOpen);
   const closeListMenu = useCallback(() => setListMenuOpen(false), []);
@@ -634,6 +639,11 @@ export default function CardDetailPanel({
           onDelete={() => store.deleteItem(card.id, it.id)}
           onDragStart={beginItemDrag}
           onNudge={(dir) => store.nudgeItem(card.id, it.id, dir)}
+          selectMode={selectMode && !ro}
+          selected={selectedIdSet.has(it.id)}
+          onToggleSelect={() =>
+            setSelectedIds((prev) => (prev.includes(it.id) ? prev.filter((id) => id !== it.id) : [...prev, it.id]))
+          }
           linked={it.ref ? linkedOf(it.ref, it.text) : undefined}
         />
         {slotAfter === it.id && slot}
@@ -906,59 +916,42 @@ export default function CardDetailPanel({
               <Roll value={checked} />/<Roll value={total} />
             </span>
             {!ro && total > 0 && (
-              <SelectionMenu
-                label="Select"
-                searchLabel="Find items"
-                items={card.items.map((it): SelectionItem => {
-                  const linked = it.ref ? linkedOf(it.ref, it.text) : undefined;
-                  const meta = [it.done ? 'Done' : '', linked ? 'Linked to do' : ''].filter(Boolean).join(' · ');
-                  return {
-                    id: it.id,
-                    title: linked ? linked.title : plainText(it.text) || 'Untitled item',
-                    description: meta || undefined,
-                  };
-                })}
-                selectedIds={selectedItems.map((i) => i.id)}
-                onChange={setSelectedIds}
-              />
+              <button
+                type="button"
+                className={`dt-checklist-select-toggle${selectMode ? ' active' : ''}`}
+                aria-label={selectMode ? 'Exit selection' : 'Select items'}
+                aria-pressed={selectMode}
+                title={selectMode ? 'Done selecting' : 'Select items'}
+                onClick={() => {
+                  setSelectMode((v) => {
+                    if (v) setSelectedIds([]);
+                    return !v;
+                  });
+                }}
+              >
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <path d="m8.5 12.5 2.5 2.5 5-5" />
+                </svg>
+              </button>
             )}
-            {!ro && (checked > 0 || selectedItems.length > 0) && (
+            {checked > 0 && !ro && (
               <div className="dt-menu-anchor">
                 <button
                   type="button"
-                  className={selectedItems.length > 0 ? 'dt-checklist-actions-btn' : 'dt-list-more'}
+                  className="dt-list-more"
                   aria-label="Checklist actions"
                   aria-haspopup="menu"
                   aria-expanded={listMenuOpen}
                   onClick={() => setListMenuOpen((v) => !v)}
                 >
-                  {selectedItems.length > 0 ? 'Actions' : <MoreIcon size={18} />}
+                  <MoreIcon size={18} />
                 </button>
                 {listMenuPresence.mounted && (
                   <ChecklistMenu
                     closing={listMenuPresence.closing}
                     checked={checked}
-                    selectedCount={selectedItems.length}
-                    selectedPromotableCount={selectedPromotable.length}
-                    selectedSingleLinked={selectedItems.length === 1 ? !!selectedItems[0].ref : undefined}
                     onClose={closeListMenu}
-                    onPromoteSelected={() => {
-                      const ids = selectedPromotable.map((item) => item.id);
-                      setSelectedIds([]);
-                      actions.promoteItems(card.id, ids);
-                    }}
-                    onEditSelected={() => {
-                      const item = selectedItems[0];
-                      if (!item) return;
-                      setSelectedIds([]);
-                      if (item.ref) linkedOf(item.ref, item.text).onOpen();
-                      else setEditItem({ id: item.id, caret: 'end' });
-                    }}
-                    onDeleteSelected={() => {
-                      const ids = selectedItems.map((item) => item.id);
-                      setSelectedIds([]);
-                      deleteSelectedSmoothly(ids);
-                    }}
                     onUncheckAll={() => store.uncheckAllAction(card.id)}
                     onClear={clearCheckedSmoothly}
                   />
@@ -966,6 +959,73 @@ export default function CardDetailPanel({
               </div>
             )}
           </div>
+          {selectMode && !ro && total > 0 && (
+            <div className="dt-select-bar" role="toolbar" aria-label="Checklist selection actions">
+              <button
+                type="button"
+                className="dt-select-bar-btn"
+                onClick={() => setSelectedIds(allSelected ? [] : card.items.map((i) => i.id))}
+              >
+                {allSelected ? 'Deselect all' : `Select all ${total}`}
+              </button>
+              <div className="dt-select-bar-actions">
+                <button
+                  type="button"
+                  className="dt-select-bar-btn"
+                  disabled={!selectedPromotable.length}
+                  onClick={() => {
+                    const ids = selectedPromotable.map((item) => item.id);
+                    setSelectedIds([]);
+                    setSelectMode(false);
+                    actions.promoteItems(card.id, ids);
+                  }}
+                >
+                  Convert to todo{selectedPromotable.length > 1 ? ` (${selectedPromotable.length})` : ''}
+                </button>
+                <button
+                  type="button"
+                  className="dt-select-bar-btn"
+                  disabled={selectedItems.length !== 1}
+                  onClick={() => {
+                    const item = selectedItems[0];
+                    if (!item) return;
+                    setSelectedIds([]);
+                    setSelectMode(false);
+                    if (item.ref) linkedOf(item.ref, item.text).onOpen();
+                    else setEditItem({ id: item.id, caret: 'end' });
+                  }}
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  className="dt-select-bar-btn danger"
+                  disabled={!selectedItems.length}
+                  onClick={() => {
+                    const ids = selectedItems.map((item) => item.id);
+                    setSelectedIds([]);
+                    setSelectMode(false);
+                    deleteSelectedSmoothly(ids);
+                  }}
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" />
+                  </svg>
+                  <span>Delete {selectedItems.length}</span>
+                </button>
+              </div>
+              <button
+                type="button"
+                className="dt-select-bar-btn dt-select-bar-done"
+                onClick={() => {
+                  setSelectedIds([]);
+                  setSelectMode(false);
+                }}
+              >
+                Done
+              </button>
+            </div>
+          )}
           <div className="dt-rows" ref={rowsRef}>
             {shownRows.map((p) => (
               <Fragment key={p.item.id}>{renderChecklistRow(p)}</Fragment>

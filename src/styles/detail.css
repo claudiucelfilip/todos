@@ -282,33 +282,88 @@
   gap: 8px;
   margin-bottom: 8px;
 }
-.dt-checklist-head .selection-menu-anchor {
-  flex: none;
-}
-.dt-checklist-head .label-filter-btn,
-.dt-checklist-actions-btn {
+.dt-checklist-select-toggle {
+  width: 28px;
+  height: 28px;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 9px;
-  border: 1px solid var(--line);
+  justify-content: center;
+  flex: none;
+  border: 1px solid transparent;
   border-radius: 8px;
-  background: var(--surface);
+  background: none;
   color: var(--muted);
+  cursor: pointer;
+}
+.dt-checklist-select-toggle:hover {
+  background: var(--track);
+  color: var(--ink);
+}
+.dt-checklist-select-toggle.active {
+  color: var(--accent);
+  background: var(--accent-tint);
+  border-color: var(--accent);
+}
+.dt-select-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  background: var(--accent-tint);
+  border: 1px solid var(--line);
+}
+.dt-select-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+}
+.dt-select-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink);
   font: 500 12px/1 var(--font-ui);
   white-space: nowrap;
   cursor: pointer;
 }
-.dt-checklist-head .label-filter-btn:hover,
-.dt-checklist-actions-btn:hover,
-.dt-checklist-actions-btn[aria-expanded='true'] {
-  color: var(--ink);
+.dt-select-bar-btn:hover:not(:disabled) {
   background: var(--track);
 }
-.dt-checklist-head .label-filter-btn.active {
-  color: var(--accent);
-  border-color: var(--accent);
+.dt-select-bar-btn:disabled {
+  color: var(--muted);
+  opacity: 0.45;
+  cursor: default;
+}
+.dt-select-bar-btn.danger:not(:disabled) {
+  color: var(--control-danger, var(--ink));
+}
+.dt-select-bar-done {
+  margin-left: auto;
+  font-weight: 600;
+}
+.dt-row-select {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.dt-row.selecting {
+  cursor: pointer;
+}
+.dt-row.selecting.selected {
+  background: var(--accent-tint);
 }
 .dt-label {
   color: var(--muted);

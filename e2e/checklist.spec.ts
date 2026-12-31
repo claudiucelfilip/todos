@@ -190,15 +190,12 @@ test('checklist selection applies actions and removes row action icons', async (
   await openFromNotes(app, 'n0'); // Lemons, Parmesan, Oat milk, Dish soap
   await expect(panel(app).locator('.dt-row-actions')).toHaveCount(0);
 
-  await panel(app).getByRole('button', { name: 'Select' }).click();
-  const dialog = app.getByRole('dialog', { name: 'Select' });
-  await dialog.getByLabel('Lemons').check();
-  await dialog.getByLabel('Oat milk').check();
-  await dialog.getByRole('button', { name: 'Done' }).click();
-
-  await expect(panel(app).getByRole('button', { name: '2 selected' })).toBeVisible();
-  await panel(app).getByRole('button', { name: 'Checklist actions' }).click();
-  await app.getByRole('menuitem', { name: 'Convert 2 to to dos' }).click();
+  await panel(app).getByRole('button', { name: 'Select items' }).click();
+  const bar = panel(app).getByRole('toolbar', { name: 'Checklist selection actions' });
+  await expect(bar).toBeVisible();
+  await panel(app).getByRole('checkbox', { name: 'Select Lemons' }).check();
+  await panel(app).getByRole('checkbox', { name: 'Select Oat milk' }).check();
+  await bar.getByRole('button', { name: 'Convert to todo (2)' }).click();
 
   await expect.poll(async () => {
     const items = (await api.cards()).find((c) => c.id === K('n0')).items;
@@ -206,19 +203,15 @@ test('checklist selection applies actions and removes row action icons', async (
   }).toEqual(['Lemons', 'Oat milk']);
 
   // Single selection can edit, and multi-selection can delete.
-  await panel(app).getByRole('button', { name: 'Select' }).click();
-  await app.getByRole('dialog', { name: 'Select' }).getByLabel('Parmesan').check();
-  await app.getByRole('dialog', { name: 'Select' }).getByRole('button', { name: 'Done' }).click();
-  await panel(app).getByRole('button', { name: 'Checklist actions' }).click();
-  await app.getByRole('menuitem', { name: 'Edit' }).click();
+  await panel(app).getByRole('button', { name: 'Select items' }).click();
+  await panel(app).getByRole('checkbox', { name: 'Select Parmesan' }).check();
+  await bar.getByRole('button', { name: 'Edit' }).click();
   await expect(panel(app).getByRole('textbox', { name: 'Edit item' })).toBeFocused();
   await app.keyboard.press('Escape');
 
-  await panel(app).getByRole('button', { name: 'Select' }).click();
-  await app.getByRole('dialog', { name: 'Select' }).getByLabel('Parmesan').check();
-  await app.getByRole('dialog', { name: 'Select' }).getByLabel('Dish soap').check();
-  await app.getByRole('dialog', { name: 'Select' }).getByRole('button', { name: 'Done' }).click();
-  await panel(app).getByRole('button', { name: 'Checklist actions' }).click();
-  await app.getByRole('menuitem', { name: 'Delete 2 items' }).click();
+  await panel(app).getByRole('button', { name: 'Select items' }).click();
+  await panel(app).getByRole('checkbox', { name: 'Select Parmesan' }).check();
+  await panel(app).getByRole('checkbox', { name: 'Select Dish soap' }).check();
+  await bar.getByRole('button', { name: 'Delete 2' }).click();
   await expect.poll(async () => (await api.cards()).find((c) => c.id === K('n0')).items.length).toBe(2);
 });

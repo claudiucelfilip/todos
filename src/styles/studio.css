@@ -453,8 +453,10 @@ html, body, :root .app { background: var(--variant-canvas) !important; }
 :root .app :is(.dt-panel,.dt-sheet) .dt-row-wrap { width:100%; margin:0; border-radius:0; }
 :root .app :is(.dt-panel,.dt-sheet) .dt-rows { gap:0; }
 :root .app :is(.dt-panel,.dt-sheet) .dt-checklist-head { margin:0; }
-:root .app :is(.dt-panel,.dt-sheet) .dt-checklist-head :is(.label-filter-btn,.dt-checklist-actions-btn) { color:var(--editor-ink); border:1px solid var(--editor-line); background:transparent; border-radius:0; height:28px; padding:0 8px; font-size:12px; gap:5px; }
-:root .app :is(.dt-panel,.dt-sheet) .dt-checklist-head .label-filter-btn.active { color:var(--studio-accent); border-color:var(--studio-accent); }
+:root .app :is(.dt-panel,.dt-sheet) .dt-checklist-select-toggle { color:var(--editor-ink); border-radius:0; }
+:root .app :is(.dt-panel,.dt-sheet) .dt-checklist-select-toggle.active { color:var(--studio-accent); border-color:var(--studio-accent); background:var(--accent-tint); }
+:root .app :is(.dt-panel,.dt-sheet) .dt-select-bar { border-radius:0; border:0; border-bottom:1px solid var(--editor-line); margin:0; background:rgb(var(--editor-neutral) / 6%); }
+:root .app :is(.dt-panel,.dt-sheet) .dt-select-bar-btn { color:var(--editor-ink); }
 :root .app :is(.dt-panel,.dt-sheet) .dt-row { margin:0; padding:8px 12px; gap:10px; min-height:40px; border:0; border-bottom:1px solid var(--editor-line); border-radius:0; background:transparent; box-shadow:none; }
 :root .app :is(.dt-panel,.dt-sheet) .dt-row:not(.ref) { align-items:center; }
 :root .app :is(.dt-panel,.dt-sheet) .dt-row:not(.ref) .dt-box { margin-top:0; }
