@@ -1026,12 +1026,18 @@ export const actions = {
   },
 
   deleteItem(cardId: string, itemId: string): void {
+    actions.deleteItems(cardId, [itemId]);
+  },
+
+  deleteItems(cardId: string, itemIds: string[]): void {
     const card = findById(cardId);
-    const it = card?.items.find((i) => i.id === itemId);
-    if (!card || !it) return;
-    pushUndo('remove item');
-    commit(card, removeItems(card, [itemId]));
-    showToast(copy.itemRemoved(it.text), { undo: undoTop });
+    if (!card || !itemIds.length) return;
+    const idSet = new Set(itemIds);
+    const removed = card.items.filter((i) => idSet.has(i.id));
+    if (!removed.length) return;
+    pushUndo(removed.length === 1 ? 'remove item' : 'remove items');
+    commit(card, removeItems(card, removed.map((i) => i.id)));
+    showToast(removed.length === 1 ? copy.itemRemoved(removed[0].text) : `Removed ${removed.length} items`, { undo: undoTop });
   },
 
   clearChecked(cardId: string): void {
@@ -1272,16 +1278,32 @@ export const actions = {
     const item = parent?.items.find((row) => row.id === itemId);
     if (!parent || !item) return undefined;
     if (item.ref) return findById(item.ref);
-    pushUndo('make item a to do');
-    const labels = workflowLabels(parent.labels, item.done ? 'done' : 'todo');
-    const child = insert(updateCard(migrateWorkflow({ ...newCardBase(), id: item.id, kind: 'note' }), {
-      notes: item.text,
-      labels,
-    }));
+    return actions.promoteItems(parentId, [itemId])[0];
+  },
+
+  /** Promote one or more unlinked checklist items into linked to-do cards in a single undo step. */
+  promoteItems(parentId: string, itemIds: string[]): Card[] {
+    const parent = findById(parentId);
+    if (!parent || !itemIds.length) return [];
+    const idSet = new Set(itemIds);
+    const targets = parent.items.filter((row) => idSet.has(row.id) && !row.ref);
+    if (!targets.length) return [];
+    pushUndo(targets.length === 1 ? 'make item a to do' : 'make items to dos');
+    const refById = new Map<string, string>();
+    const children: Card[] = [];
+    for (const item of targets) {
+      const labels = workflowLabels(parent.labels, item.done ? 'done' : 'todo');
+      const child = insert(updateCard(migrateWorkflow({ ...newCardBase(), id: item.id, kind: 'note' }), {
+        notes: item.text,
+        labels,
+      }));
+      refById.set(item.id, child.id);
+      children.push(child);
+    }
     const current = findById(parentId)!;
-    commit(current, updateCard(current, { items: current.items.map(row => row.id === itemId ? { ...row, ref: child.id } : row) }), 'items');
-    showToast(`Made '${nameOf(child)}' a to do`, { undo: undoTop });
-    return child;
+    commit(current, updateCard(current, { items: current.items.map(row => refById.has(row.id) ? { ...row, ref: refById.get(row.id)! } : row) }), 'items');
+    showToast(children.length === 1 ? `Made '${nameOf(children[0])}' a to do` : `Made ${children.length} items to dos`, { undo: undoTop });
+    return children;
   },
 
   /** `[[query` with no match creates a linked to do in one undo step. */

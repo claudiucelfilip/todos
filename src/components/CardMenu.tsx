@@ -146,18 +146,62 @@ export default function CardMenu({ card, closing, onClose, onSomeday, onRepeat, 
   );
 }
 
-/** The Checklist header's ··· menu (§11.10 D): shown once something is checked. */
-export function ChecklistMenu({ checked, onClose, onUncheckAll, onClear, closing }: { checked: number; onClose(): void; onUncheckAll(): void; onClear(): void; closing?: boolean }) {
+/** The Checklist header's ··· / Actions menu: applies actions to selected items and/or checked items. */
+export function ChecklistMenu({
+  checked,
+  selectedCount = 0,
+  selectedPromotableCount = 0,
+  selectedSingleLinked,
+  onClose,
+  onPromoteSelected,
+  onEditSelected,
+  onDeleteSelected,
+  onUncheckAll,
+  onClear,
+  closing,
+}: {
+  checked: number;
+  selectedCount?: number;
+  selectedPromotableCount?: number;
+  selectedSingleLinked?: boolean;
+  onClose(): void;
+  onPromoteSelected?(): void;
+  onEditSelected?(): void;
+  onDeleteSelected?(): void;
+  onUncheckAll(): void;
+  onClear(): void;
+  closing?: boolean;
+}) {
   const menu = useMenu(onClose);
   const { run } = menu;
   return (
     <FloatingMenu menu={menu} closing={closing}>
-      <button type="button" role="menuitem" onClick={run(onUncheckAll)}>
-        Uncheck all
-      </button>
-      <button type="button" role="menuitem" onClick={run(onClear)}>
-        Clear {checked} checked
-      </button>
+      {selectedCount > 0 && selectedPromotableCount > 0 && onPromoteSelected && (
+        <button type="button" role="menuitem" onClick={run(onPromoteSelected)}>
+          {selectedPromotableCount === 1 ? 'Convert to todo' : `Convert ${selectedPromotableCount} to to dos`}
+        </button>
+      )}
+      {selectedCount === 1 && onEditSelected && (
+        <button type="button" role="menuitem" onClick={run(onEditSelected)}>
+          {selectedSingleLinked ? 'Edit to do' : 'Edit'}
+        </button>
+      )}
+      {selectedCount > 0 && onDeleteSelected && (
+        <button type="button" role="menuitem" className="danger" onClick={run(onDeleteSelected)}>
+          {selectedCount === 1 ? 'Delete item' : `Delete ${selectedCount} items`}
+        </button>
+      )}
+      {selectedCount > 0 && checked > 0 && <div className="dt-item-menu-divider" role="separator" />}
+      {checked > 0 && (
+        <button type="button" role="menuitem" onClick={run(onUncheckAll)}>
+          Uncheck all
+        </button>
+      )}
+      {checked > 0 && (
+        <button type="button" role="menuitem" onClick={run(onClear)}>
+          Clear {checked} checked
+        </button>
+      )}
     </FloatingMenu>
   );
 }

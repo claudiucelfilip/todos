@@ -1018,5 +1018,24 @@ console.log('');
   await tick();
 }
 
+// Batch checklist selection actions: promoteItems and deleteItems.
+{
+  const cardOf = (id: string) => state.board.cards.find((c) => c.id === id)!;
+  const parent = actions.createBlank('todo');
+  actions.setTitle(parent.id, 'Batch list');
+  actions.addItemsBatch(parent.id, ['One', 'Two', 'Three']);
+  const [one, two, three] = cardOf(parent.id).items;
+  const promoted = actions.promoteItems(parent.id, [one.id, two.id]);
+  check('promoteItems creates linked cards for each unlinked item', promoted.length === 2 && cardOf(parent.id).items[0].ref === promoted[0].id && cardOf(parent.id).items[1].ref === promoted[1].id);
+  check('promoteItems skips already-linked items', actions.promoteItems(parent.id, [one.id, two.id]).length === 0);
+  actions.undo();
+  check('undo promoteItems restores unlinked rows and removes children in one step', !cardOf(parent.id).items[0].ref && !cardOf(parent.id).items[1].ref && !state.board.cards.some(c => c.id === promoted[0].id || c.id === promoted[1].id));
+  actions.deleteItems(parent.id, [one.id, three.id]);
+  check('deleteItems removes all selected items in one step', cardOf(parent.id).items.map(i => i.id).join() === two.id);
+  actions.undo();
+  check('undo deleteItems restores all removed items in one step', cardOf(parent.id).items.length === 3);
+  await tick();
+}
+
 console.log(failures === 0 ? 'RESULT: ALL PASS' : `RESULT: ${failures} FAILED`);
 process.exit(failures === 0 ? 0 : 1);

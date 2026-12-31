@@ -1,8 +1,6 @@
 // Checklist rows support inline editing, touch gestures, and linked notes.
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 import { flushSync } from 'react-dom';
-import ChecklistItemMenu from './ChecklistItemMenu';
-import { useDropdownPresence } from '../hooks/useDropdownPresence';
 import type { CardItem } from '../lib/types';
 import { useSwipeRow } from '../hooks/useSwipeRow';
 import { useTouchUI } from '../hooks/useLayout';
@@ -24,7 +22,6 @@ interface Props {
   onEdit(text: string): void;
   onSplit(before: string, after: string): void;
   onDelete(): void;
-  onPromote(): void;
   /** Opens the editor with the caret there: 'start' for the half an Enter split off, 'end' after the item below was removed. */
   editRequest?: 'start' | 'end';
   onEditStarted?(): void;
@@ -40,11 +37,8 @@ const LONG_PRESS = 350;
 const MOVE_PX = 6; // mouse drag threshold, and the touch move that turns a hold into a drag
 const SCROLL_PX = 8; // touch movement before the hold: a scroll or a swipe
 
-export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle, onEdit, onSplit, onDelete, onPromote, editRequest, onEditStarted, onRemoveEmpty, onDragStart, onNudge, linked }: Props) {
+export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle, onEdit, onSplit, onDelete, editRequest, onEditStarted, onRemoveEmpty, onDragStart, onNudge, linked }: Props) {
   const [active, setActive] = useState(false);
-  const [actionsOpen, setActionsOpen] = useState(false);
-  const actionsPresence = useDropdownPresence(actionsOpen);
-  const actionsButton = useRef<HTMLButtonElement>(null);
   const [editing, setEditing] = useState(!!editRequest);
   const caret = useRef<'start' | 'end' | null>(editRequest ?? null);
   const discard = useRef(false); // the row is being removed from its editor: its blur must not save
@@ -102,7 +96,7 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
   const touchUI = useTouchUI();
   const touchRow = phone || touchUI;
   const swipe = useSwipeRow({
-    enabled: touchRow && !editing && !actionsOpen,
+    enabled: touchRow && !editing,
     left: true,
     right: false,
     confirmCommit: true,
@@ -112,7 +106,7 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
   useEffect(() => {
     if (!active) return;
     const outside = (event: globalThis.PointerEvent) => {
-      if (!swipe.wrap.current?.contains(event.target as Node) && !(event.target as Element).closest('.dt-item-menu')) setActive(false);
+      if (!swipe.wrap.current?.contains(event.target as Node)) setActive(false);
     };
     document.addEventListener('pointerdown', outside, true);
     return () => document.removeEventListener('pointerdown', outside, true);
@@ -136,7 +130,7 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
     lastPointer.current = e.pointerType;
     suppressClick.current = false; // a drag that ended off the row never got its click
     const t = e.target as HTMLElement;
-    if (editing || t.closest('a, .ref-open, .dt-row-del, .dt-row-actions, .dt-row-edit, .link-prompt')) return;
+    if (editing || t.closest('a, .ref-open, .dt-row-del, .dt-row-edit, .link-prompt')) return;
     const mode = dragMode(e.pointerType, e.button);
     if (mode === 'threshold') {
       mouse.current = { x: e.clientX, y: e.clientY };
@@ -216,7 +210,6 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
     enterIndex >= 0 ? 'enter' : '',
     linked ? 'ref' : '',
     active ? 'item-active' : '',
-    actionsOpen ? 'item-menu-open' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -261,7 +254,7 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
             return;
           }
           const t = e.target as HTMLElement;
-          if (t.closest('a, .dt-row-del, .dt-row-actions, .dt-row-handle, .dt-row-edit, .link-prompt')) return;
+          if (t.closest('a, .dt-row-del, .dt-row-handle, .dt-row-edit, .link-prompt')) return;
           if (t.closest('.dt-box')) {
             onToggle();
             return;
@@ -379,26 +372,7 @@ export default function ChecklistRow({ item, phone, enterIndex, hidden, onToggle
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="m9 6 6 6-6 6" /></svg>
           </button>
         )}
-        <button
-          ref={actionsButton}
-          disabled={editing}
-          type="button"
-          className="dt-row-actions"
-          aria-label={`Options for ${plainText(item.text)}`}
-          title="Item options"
-          aria-haspopup="menu"
-          aria-expanded={actionsOpen}
-          onClick={(event) => { event.stopPropagation(); setActionsOpen(open => !open); }}
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
-            <path d="M4 7h9m4 0h3M4 17h3m4 0h9" />
-            <circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" />
-          </svg>
-        </button>
       </div>
-      {actionsPresence.mounted && !editing && (
-        <ChecklistItemMenu anchor={actionsButton} phone={touchRow} closing={actionsPresence.closing} linked={!!linked} onEdit={() => linked ? linked.onOpen() : setEditing(true)} onClose={() => setActionsOpen(false)} onPromote={onPromote} onDelete={removeSmoothly} />
-      )}
       {editing && links.prompt}
     </div>
   );

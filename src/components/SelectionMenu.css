@@ -3,7 +3,7 @@
 .selection-menu-anchor .label-filter-btn svg { flex: none; }
 .label-pop.selection-menu {
   box-sizing: border-box;
-  z-index: 80;
+  z-index: 160;
   display: flex;
   flex-direction: column;
   gap: 8px;

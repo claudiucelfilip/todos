@@ -11,6 +11,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent,
@@ -26,6 +27,7 @@ import AddItemsField from './AddItemsField';
 import ChecklistRow from './ChecklistRow';
 import { CloseIcon, MoreIcon } from './Icons';
 import Roll from './Roll';
+import SelectionMenu, { type SelectionItem } from './SelectionMenu';
 import { instantMotion, staggerIndex, usePresence } from '../lib/presence';
 import CardMenu, { ChecklistMenu } from './CardMenu';
 import { AssistantSparkle } from './AssistantPanel';
@@ -94,7 +96,7 @@ export default function CardDetailPanel({
   useOutsideDismiss(rootRef, () => {
     restoreFocus.current = false;
     (onOutsideClose ?? onClose)();
-  }, `.dt-menu-float, .label-picker, .remind-pop, .card-face[data-card-id="${CSS.escape(card.id)}"], .note-card[data-card-id="${CSS.escape(card.id)}"]`);
+  }, `.dt-menu-float, .label-picker, .remind-pop, .selection-menu, .card-face[data-card-id="${CSS.escape(card.id)}"], .note-card[data-card-id="${CSS.escape(card.id)}"]`);
   const sheetRef = useRef<HTMLDivElement>(null);
   // Input-mode changes must not replay an entrance on an already-open panel.
   useLayoutEffect(() => {
@@ -388,15 +390,21 @@ export default function CardDetailPanel({
   const leavingCount = presentRows.filter((r) => r.leaving).length;
 
   const checked = card.items.filter((i) => i.done).length;
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  useEffect(() => {
+    setSelectedIds([]);
+  }, [card.id]);
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedItems = useMemo(() => card.items.filter((i) => selectedIdSet.has(i.id)), [card.items, selectedIdSet]);
+  const selectedPromotable = useMemo(() => selectedItems.filter((i) => !i.ref), [selectedItems]);
   const [listMenuOpen, setListMenuOpen] = useState(false);
   const listMenuPresence = useDropdownPresence(listMenuOpen);
   const closeListMenu = useCallback(() => setListMenuOpen(false), []);
 
-  // "Clear checked": the checked rows collapse (bottom-up, 30 ms apart) and then go in one write.
+  // Collapse rows (bottom-up, 30 ms apart) and then commit the removal in one write.
   const clearing = useRef(false);
-  const clearCheckedSmoothly = () => {
-    if (clearing.current) return;
-    const ids = card.items.filter((i) => i.done).map((i) => i.id);
+  const removeItemsSmoothly = (ids: string[], commit: () => void) => {
+    if (clearing.current || !ids.length) return;
     const wraps = ids
       .map(
         (id) =>
@@ -406,7 +414,7 @@ export default function CardDetailPanel({
       )
       .filter((w): w is HTMLElement => !!w);
     if (!wraps.length) {
-      store.clearChecked(card.id);
+      commit();
       return;
     }
     clearing.current = true;
@@ -418,11 +426,18 @@ export default function CardDetailPanel({
           if (--left > 0) return;
           clearing.current = false;
           ids.forEach(markSlidOut);
-          store.clearChecked(card.id);
+          commit();
         },
         Math.min(wraps.length - 1 - i, 8) * 30,
       ),
     );
+  };
+  const clearCheckedSmoothly = () => {
+    const ids = card.items.filter((i) => i.done).map((i) => i.id);
+    removeItemsSmoothly(ids, () => store.clearChecked(card.id));
+  };
+  const deleteSelectedSmoothly = (ids: string[]) => {
+    removeItemsSmoothly(ids, () => store.deleteItems(card.id, ids));
   };
   const total = card.items.length;
   // ---- menu -------------------------------------------------------------------------
@@ -617,9 +632,6 @@ export default function CardDetailPanel({
             else rowsRef.current?.querySelector<HTMLTextAreaElement>('.dt-add-input')?.focus();
           }}
           onDelete={() => store.deleteItem(card.id, it.id)}
-          onPromote={() => {
-            actions.promoteItem(card.id, it.id);
-          }}
           onDragStart={beginItemDrag}
           onNudge={(dir) => store.nudgeItem(card.id, it.id, dir)}
           linked={it.ref ? linkedOf(it.ref, it.text) : undefined}
@@ -893,23 +905,60 @@ export default function CardDetailPanel({
             <span className="dt-progress mono" aria-live="polite">
               <Roll value={checked} />/<Roll value={total} />
             </span>
-            {checked > 0 && !ro && (
+            {!ro && total > 0 && (
+              <SelectionMenu
+                label="Select"
+                searchLabel="Find items"
+                items={card.items.map((it): SelectionItem => {
+                  const linked = it.ref ? linkedOf(it.ref, it.text) : undefined;
+                  const meta = [it.done ? 'Done' : '', linked ? 'Linked to do' : ''].filter(Boolean).join(' · ');
+                  return {
+                    id: it.id,
+                    title: linked ? linked.title : plainText(it.text) || 'Untitled item',
+                    description: meta || undefined,
+                  };
+                })}
+                selectedIds={selectedItems.map((i) => i.id)}
+                onChange={setSelectedIds}
+              />
+            )}
+            {!ro && (checked > 0 || selectedItems.length > 0) && (
               <div className="dt-menu-anchor">
                 <button
                   type="button"
-                  className="dt-list-more"
+                  className={selectedItems.length > 0 ? 'dt-checklist-actions-btn' : 'dt-list-more'}
                   aria-label="Checklist actions"
                   aria-haspopup="menu"
                   aria-expanded={listMenuOpen}
                   onClick={() => setListMenuOpen((v) => !v)}
                 >
-                  <MoreIcon size={18} />
+                  {selectedItems.length > 0 ? 'Actions' : <MoreIcon size={18} />}
                 </button>
                 {listMenuPresence.mounted && (
                   <ChecklistMenu
                     closing={listMenuPresence.closing}
                     checked={checked}
+                    selectedCount={selectedItems.length}
+                    selectedPromotableCount={selectedPromotable.length}
+                    selectedSingleLinked={selectedItems.length === 1 ? !!selectedItems[0].ref : undefined}
                     onClose={closeListMenu}
+                    onPromoteSelected={() => {
+                      const ids = selectedPromotable.map((item) => item.id);
+                      setSelectedIds([]);
+                      actions.promoteItems(card.id, ids);
+                    }}
+                    onEditSelected={() => {
+                      const item = selectedItems[0];
+                      if (!item) return;
+                      setSelectedIds([]);
+                      if (item.ref) linkedOf(item.ref, item.text).onOpen();
+                      else setEditItem({ id: item.id, caret: 'end' });
+                    }}
+                    onDeleteSelected={() => {
+                      const ids = selectedItems.map((item) => item.id);
+                      setSelectedIds([]);
+                      deleteSelectedSmoothly(ids);
+                    }}
                     onUncheckAll={() => store.uncheckAllAction(card.id)}
                     onClear={clearCheckedSmoothly}
                   />

@@ -185,3 +185,40 @@ for (const theme of ['light', 'dark', 'sky'] as const) {
       if (await app.locator(sel).count()) expect(await contrast(sel), sel).toBeGreaterThan(4.5);
   });
 }
+
+test('checklist selection applies actions and removes row action icons', async ({ app, api }) => {
+  await openFromNotes(app, 'n0'); // Lemons, Parmesan, Oat milk, Dish soap
+  await expect(panel(app).locator('.dt-row-actions')).toHaveCount(0);
+
+  await panel(app).getByRole('button', { name: 'Select' }).click();
+  const dialog = app.getByRole('dialog', { name: 'Select' });
+  await dialog.getByLabel('Lemons').check();
+  await dialog.getByLabel('Oat milk').check();
+  await dialog.getByRole('button', { name: 'Done' }).click();
+
+  await expect(panel(app).getByRole('button', { name: '2 selected' })).toBeVisible();
+  await panel(app).getByRole('button', { name: 'Checklist actions' }).click();
+  await app.getByRole('menuitem', { name: 'Convert 2 to to dos' }).click();
+
+  await expect.poll(async () => {
+    const items = (await api.cards()).find((c) => c.id === K('n0')).items;
+    return items.filter((i: any) => i.ref).map((i: any) => i.text);
+  }).toEqual(['Lemons', 'Oat milk']);
+
+  // Single selection can edit, and multi-selection can delete.
+  await panel(app).getByRole('button', { name: 'Select' }).click();
+  await app.getByRole('dialog', { name: 'Select' }).getByLabel('Parmesan').check();
+  await app.getByRole('dialog', { name: 'Select' }).getByRole('button', { name: 'Done' }).click();
+  await panel(app).getByRole('button', { name: 'Checklist actions' }).click();
+  await app.getByRole('menuitem', { name: 'Edit' }).click();
+  await expect(panel(app).getByRole('textbox', { name: 'Edit item' })).toBeFocused();
+  await app.keyboard.press('Escape');
+
+  await panel(app).getByRole('button', { name: 'Select' }).click();
+  await app.getByRole('dialog', { name: 'Select' }).getByLabel('Parmesan').check();
+  await app.getByRole('dialog', { name: 'Select' }).getByLabel('Dish soap').check();
+  await app.getByRole('dialog', { name: 'Select' }).getByRole('button', { name: 'Done' }).click();
+  await panel(app).getByRole('button', { name: 'Checklist actions' }).click();
+  await app.getByRole('menuitem', { name: 'Delete 2 items' }).click();
+  await expect.poll(async () => (await api.cards()).find((c) => c.id === K('n0')).items.length).toBe(2);
+});

@@ -279,7 +279,36 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   margin-bottom: 8px;
+}
+.dt-checklist-head .selection-menu-anchor {
+  flex: none;
+}
+.dt-checklist-head .label-filter-btn,
+.dt-checklist-actions-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font: 500 12px/1 var(--font-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dt-checklist-head .label-filter-btn:hover,
+.dt-checklist-actions-btn:hover,
+.dt-checklist-actions-btn[aria-expanded='true'] {
+  color: var(--ink);
+  background: var(--track);
+}
+.dt-checklist-head .label-filter-btn.active {
+  color: var(--accent);
+  border-color: var(--accent);
 }
 .dt-label {
   color: var(--muted);
